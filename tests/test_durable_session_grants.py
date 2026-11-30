@@ -1179,3 +1179,41 @@ def test_an_outage_answer_does_not_carry_over_to_the_next_request_on_a_connectio
             patch.dict(sys.modules, {'aiohttp_security': security, 'aiohttp_session': sessions}):
         assert asyncio.run(one_connection()) == [503, 401]
 
+
+
+def test_a_sign_out_during_an_outage_takes_effect_once_the_store_is_back():
+    fake, clock = FakeDynamo(), Clock()
+    svc, auth = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    copy_of_cookie = dict(cookie)
+    fake.failures[('delete_item', None)] = unreachable
+    request(svc, auth, cookie, clock, path='/logout')
+    assert len(fake.grants()) == 1
+    deletes = fake.count('delete_item')
+    for _ in range(5):                                  # still down: at +10 s and +40 s only
+        clock.now += 10
+        request(svc, auth, {}, clock)
+    assert fake.count('delete_item') - deletes == 2
+    fake.failures.clear()
+    clock.now += 31
+    request(svc, auth, {}, clock)                      # any later request retries it
+    assert fake.grants() == {}
+    assert set(fake.threads) == {'saml-session-store_0'}
+    svc2, auth2 = restart(fake, clock)
+    assert request(svc2, auth2, copy_of_cookie, clock) == 401
+
+
+def test_forced_rechecks_are_throttled_during_an_outage():
+    fake, clock = FakeDynamo(), Clock()
+    svc, auth = stored_service(fake, policy=IDLE)
+    cookie = sign_in(svc, clock)
+    clock.now += 3590                                  # near the idle limit: forced rechecks
+    fake.failures[('get_item', None)] = throttled
+    reads = fake.count('get_item')
+    for _ in range(4):
+        clock.now += 1
+        request(svc, auth, dict(cookie), clock)
+    assert fake.count('get_item') - reads == 1
+    clock.now += 5
+    request(svc, auth, dict(cookie), clock)
+    assert fake.count('get_item') - reads == 2

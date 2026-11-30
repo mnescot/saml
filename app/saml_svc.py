@@ -1874,16 +1874,41 @@ class SamlService(BaseService):
         return hashlib.sha256(marker.encode()).hexdigest()[:12]
 
     def _forget_stored_grant(self, marker):
-        """Best effort: the generation, idle and ceiling checks bound a grant
-        a failed delete leaves behind."""
+        """Delete one grant; a failure is retried (_retry_grant_deletes), so a
+        sign-out during a store outage still takes effect once it is back.
+        Runs on the store worker (or inline with no event loop)."""
         store = self._session_store()
         if store is None:
             return
         try:
             store.delete_grant(marker)
         except SessionStoreError as exc:
-            self.log.warning('SAML session %s not deleted from the session store (%s)',
-                             self._session_tag(marker), exc)
+            self.log.warning('SAML session %s not deleted from the session store (%s); '
+                             'will retry', self._session_tag(marker), exc)
+            pending = self._bookkeeping('_store_pending_grant_deletes')
+            if len(pending) >= self._STORE_BOOKKEEPING_LIMIT:
+                dropped = next(iter(pending))
+                pending.pop(dropped)
+                self.log.error('SAML session %s delete abandoned: too many pending',
+                               self._session_tag(dropped))
+            pending[marker] = True
+
+    def _retry_grant_deletes(self):
+        """Store worker: retry every grant delete that failed. A grant key is
+        never reused, so a late delete can only remove the session it names."""
+        pending = self._bookkeeping('_store_pending_grant_deletes')
+        for marker in list(pending):
+            pending.pop(marker, None)
+            self._forget_stored_grant(marker)
+
+    def _maybe_retry_grant_deletes(self):
+        if not getattr(self, '_store_pending_grant_deletes', None):
+            return
+        now = time.time()
+        if now - getattr(self, '_store_retried_at', 0) < self._STORE_RESTORE_INTERVAL:
+            return
+        self._store_retried_at = now
+        self._store_background(self._retry_grant_deletes)
 
     async def _forget_stored_grant_async(self, marker):
         if self._session_store() is not None:
@@ -1957,6 +1982,7 @@ class SamlService(BaseService):
         store = self._session_store()
         if store is None or self._group_role_policy() is None:
             return
+        self._maybe_retry_grant_deletes()
         from aiohttp_session import get_session
         session = await get_session(request)
         subject = session.get('saml_assertion_subject')
@@ -1978,7 +2004,8 @@ class SamlService(BaseService):
         revoked, or superseded by a sign-in on another instance."""
         checked = self._trim_bookkeeping('_store_rechecked', self._STORE_RECHECK_INTERVAL)
         now = time.time()
-        if not force and now - checked.get(marker, 0) < self._STORE_RECHECK_INTERVAL:
+        interval = self._STORE_RETRY_INTERVAL if force else self._STORE_RECHECK_INTERVAL
+        if now - checked.get(marker, 0) < interval:
             return
         checked[marker] = now
         try:
