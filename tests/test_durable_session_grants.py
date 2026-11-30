@@ -789,3 +789,16 @@ def test_no_store_call_runs_on_the_event_loop_thread():
     assert fake.count('delete_item', 'SUBJECT#') and fake.count('delete_item', 'GRANT#')
     assert set(fake.threads) == {'saml-session-store_0'}, set(fake.threads)
 
+
+
+def test_an_identity_this_process_invalidated_does_not_continue_the_stored_generation():
+    fake, clock = FakeDynamo(), Clock()
+    svc, auth = stored_service(fake)
+    sign_in(svc, clock)
+    generation = fake.items['SUBJECT#' + EMAIL]['generation']['S']
+    svc._group_role_denials = {EMAIL: auth.user_map[EMAIL]}      # denied here
+    stored = svc._session_store().get_subject(EMAIL)
+    with patch('time.time', clock):
+        svc._remember_group_identity({'email': EMAIL, 'name_id': 'stable-subject',
+                                      'groups': ['A', 'R']}, stored)
+    assert svc._identity_generations()[EMAIL] != generation
