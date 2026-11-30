@@ -11,6 +11,7 @@ import asyncio
 import copy
 import json
 import sys
+import threading
 import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -51,12 +52,14 @@ class FakeDynamo:
     def __init__(self):
         self.items = {}
         self.calls = []
+        self.threads = []
         # (operation, pk prefix or None) -> exception factory
         self.failures = {}
 
     def _enter(self, operation, key):
         assert self.table == STORE['table']
         self.calls.append((operation, key))
+        self.threads.append(threading.current_thread().name)
         for (op, prefix), make in self.failures.items():
             if op == operation and (prefix is None or key.startswith(prefix)):
                 raise make({'get_item': 'GetItem', 'put_item': 'PutItem', 'update_item': 'UpdateItem',
@@ -120,6 +123,7 @@ def sign_in(svc, clock, *, role='red', groups=('A', 'R'), email=EMAIL, name_id='
         assert asyncio.run(svc._apply_group_role(info, role))
         canonical = svc._group_role_identities[email]
         asyncio.run(svc._bind_group_session(SimpleNamespace(), info, canonical))
+    svc._store_drain()
     return cookie
 
 
@@ -155,6 +159,7 @@ def request(svc, auth, cookie, clock, *, path='/plugins/infosec_agent/api/status
     with patch('time.time', clock), \
             patch.dict(sys.modules, {'aiohttp_security': security, 'aiohttp_session': sessions}):
         response = asyncio.run(svc.guard_group_session(req, handler))
+    svc._store_drain()
     return response.status
 
 
@@ -680,4 +685,107 @@ def test_a_restore_fails_closed_when_the_identity_cannot_be_rerecorded():
     fake.failures[('put_item', 'SUBJECT#')] = throttled
     svc2, auth2 = restart(fake, clock)
     assert request(svc2, auth2, cookie, clock) == 401
+
+
+# ── Codex on #15 ─────────────────────────────────────────────────────────────
+def test_a_revocation_elsewhere_is_not_undone_by_a_sign_in_here():
+    # P1: green remembered the identity, so its next sign-in skipped the store
+    # and re-recorded the revoked generation, reviving green's own grant.
+    fake, clock = FakeDynamo(), Clock()
+    blue, _ = stored_service(fake)
+    sign_in(blue, clock)
+    green, green_auth = restart(fake, clock)
+    green_cookie = sign_in(green, clock)          # green issues its own session
+    blue._revoke_owned_group_account({'email': EMAIL, 'name_id': 'stable-subject', 'groups': []})
+    assert SAML.SessionGrantStore.grant_key(green_cookie['saml_assertion_marker']) in fake.items
+    sign_in(green, clock)                         # unchanged claims, after the revocation
+    fresh, fresh_auth = restart(fake, clock)
+    assert request(fresh, fresh_auth, green_cookie, clock) == 401
+
+
+def test_a_sign_in_continues_the_generation_another_instance_recorded():
+    # The store, not this process's memory, carries the generation all
+    # instances' sessions share.
+    fake, clock = FakeDynamo(), Clock()
+    blue, _ = stored_service(fake)
+    blue_cookie = sign_in(blue, clock)
+    green, green_auth = restart(fake, clock)
+    sign_in(green, clock)
+    assert request(green, green_auth, dict(blue_cookie), clock) == 200
+
+
+def test_a_sign_in_fails_closed_when_the_stored_identity_cannot_be_read():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    sign_in(svc, clock)
+    fake.failures[('get_item', 'SUBJECT#')] = throttled
+    info = {'email': EMAIL, 'name_id': 'stable-subject', 'groups': ['A', 'R']}
+    with patch('time.time', clock):
+        assert not asyncio.run(svc._apply_group_role(info, 'red'))
+
+
+def test_logout_as_the_first_request_after_a_restart_deletes_the_stored_session():
+    # P1: the account is not provisioned yet, so core resolves no user, and
+    # /logout is excluded from restoration.
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    copy_of_cookie = dict(cookie)
+    svc2, auth2 = restart(fake, clock)
+    request(svc2, auth2, cookie, clock, path='/logout')   # no account here yet
+    assert EMAIL not in auth2.user_map
+    assert fake.grants() == {}
+    svc3, auth3 = restart(fake, clock)
+    assert request(svc3, auth3, copy_of_cookie, clock) == 401
+
+
+def test_logout_needs_the_cookies_own_core_identity():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    svc2, auth2 = restart(fake, clock)
+    request(svc2, auth2, {**cookie, 'AIOHTTP_SECURITY': 'other@example.org'}, clock, path='/logout')
+    assert len(fake.grants()) == 1
+
+
+def test_signing_in_again_after_a_restart_replaces_the_browsers_stored_session():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    old = SAML.SessionGrantStore.grant_key(cookie['saml_assertion_marker'])
+    copy_of_cookie = dict(cookie)
+    svc2, _ = restart(fake, clock)
+    sessions = types.ModuleType('aiohttp_session')
+    sessions.get_session = AsyncMock(return_value=cookie)
+    info = {'email': EMAIL, 'name_id': 'stable-subject', 'groups': ['A', 'R']}
+    with patch('time.time', clock), patch.dict(sys.modules, {'aiohttp_session': sessions}):
+        assert asyncio.run(svc2._apply_group_role(info, 'red'))
+        asyncio.run(svc2._bind_group_session(SimpleNamespace(), info, svc2._group_role_identities[EMAIL]))
+    svc2._store_drain()
+    assert old not in fake.items
+    svc3, auth3 = restart(fake, clock)
+    assert request(svc3, auth3, copy_of_cookie, clock) == 401
+
+
+def test_no_store_call_runs_on_the_event_loop_thread():
+    # P2: revocation, the claims-change reset and session-end deletes were
+    # synchronous boto3 calls on the loop.
+    fake, clock = FakeDynamo(), Clock()
+    svc, auth = stored_service(fake, policy={**POLICY, 'session_idle_timeout_seconds': 3600})
+    cookie = sign_in(svc, clock)
+    sign_in(svc, clock, role='blue', groups=('B',))          # claims change: old grants reset
+    cookie = sign_in(svc, clock, role='blue', groups=('B',))
+    clock.now += 3601
+    request(svc, auth, cookie, clock)                          # idle end in current_group_identity
+    cookie = sign_in(svc, clock, role='blue', groups=('B',))
+    request(svc, auth, cookie, clock, path='/logout')
+    sign_in(svc, clock, role='blue', groups=('B',))
+
+    async def revoke_in_a_handler():
+        svc._revoke_owned_group_account({'email': EMAIL, 'name_id': 'stable-subject', 'groups': []})
+
+    asyncio.run(revoke_in_a_handler())
+    svc._store_drain()
+    assert fake.count('delete_item', 'SUBJECT#') and fake.count('delete_item', 'GRANT#')
+    assert set(fake.threads) == {'saml-session-store_0'}, set(fake.threads)
 
