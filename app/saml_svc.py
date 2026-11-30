@@ -1,8 +1,10 @@
+import asyncio
 import calendar
 import hashlib
 import json
 import os
 import logging
+import re
 import base64
 import secrets
 import time
@@ -569,6 +571,166 @@ _RED_BUTTON_HTML = (
 
 
 
+class SessionStoreError(Exception):
+    """A durable session-store call failed. Carries the error code or the
+    exception type only: a message can carry an ARN or an endpoint."""
+
+
+class SessionGrantStore:
+    """DynamoDB items that let a selected-role session outlive this process.
+
+    ``SUBJECT#<username>``: the canonical identity the latest sign-in recorded
+    (``name_id``, ``groups``, ``generation``). ``GRANT#<sha256(marker)>``: one
+    browser session (``subject``, ``name_id``, ``groups``, ``generation``,
+    ``selected_role``, ``expires_at``, ``last_activity``). The raw marker is
+    never stored: it lives only in the encrypted core cookie, and its hash is
+    a lookup key. ``NAMEID#<sha256(name_id)>``: the username that verified
+    subject last signed in as (``username``). ``ttl`` lets DynamoDB expire
+    all three.
+
+    A grant is only as good as its SUBJECT and NAMEID: a later sign-in with
+    changed claims writes a new generation, a sign-in under a new username
+    moves the NAMEID, and a revocation deletes the SUBJECT the NAMEID names,
+    so grants recorded before any of these can never be restored, even by a
+    process that never saw them in memory.
+    """
+
+    _TABLE = re.compile(r'[A-Za-z0-9_.-]{3,255}')
+    _REGION = re.compile(r'[a-z]{2}(?:-[a-z]+)+-[0-9]{1,2}')
+
+    def __init__(self, table, region, client=None):
+        self.table, self.region = table, region
+        self._client = client
+
+    def _dynamodb(self):
+        if self._client is None:
+            if not (isinstance(self.table, str) and self._TABLE.fullmatch(self.table)
+                    and isinstance(self.region, str) and self._REGION.fullmatch(self.region)):
+                raise SessionStoreError('session_store is misconfigured')
+            # Imported only when a policy names a store.
+            import boto3
+            from botocore.config import Config
+            self._client = boto3.client('dynamodb', region_name=self.region, config=Config(
+                connect_timeout=1, read_timeout=2, retries={'max_attempts': 2, 'mode': 'standard'}))
+        return self._client
+
+    def _call(self, operation, **kwargs):
+        try:
+            return getattr(self._dynamodb(), operation)(TableName=self.table, **kwargs)
+        except SessionStoreError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - every failure is a store failure
+            code = (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code')
+            raise SessionStoreError(str(code or type(exc).__name__)) from None
+
+    @staticmethod
+    def grant_key(marker):
+        return 'GRANT#' + hashlib.sha256(marker.encode()).hexdigest()
+
+    @staticmethod
+    def _subject_key(username):
+        return 'SUBJECT#' + username
+
+    def _get(self, key):
+        item = self._call('get_item', Key={'pk': {'S': key}}, ConsistentRead=True).get('Item')
+        return item if isinstance(item, dict) else None
+
+    @staticmethod
+    def _text(item, name):
+        value = (item.get(name) or {}).get('S')
+        return value if isinstance(value, str) else None
+
+    @staticmethod
+    def _number(item, name):
+        value = (item.get(name) or {}).get('N')
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    @staticmethod
+    def _texts(item, name):
+        values = (item.get(name) or {}).get('L')
+        if not isinstance(values, list):
+            return None
+        out = [(v or {}).get('S') if isinstance(v, dict) else None for v in values]
+        return tuple(out) if all(isinstance(v, str) for v in out) else None
+
+    @staticmethod
+    def _name_key(name_id):
+        return 'NAMEID#' + hashlib.sha256(name_id.encode()).hexdigest()
+
+    def get_name_owner(self, name_id):
+        """The username this verified subject last signed in as, or None."""
+        item = self._get(self._name_key(name_id))
+        return self._text(item, 'username') if item is not None else None
+
+    def put_name_owner(self, name_id, username, ttl):
+        self._call('put_item', Item={'pk': {'S': self._name_key(name_id)},
+                                     'username': {'S': username}, 'ttl': {'N': str(int(ttl))}})
+
+    def delete_name_owner(self, name_id):
+        self._call('delete_item', Key={'pk': {'S': self._name_key(name_id)}})
+
+    def get_subject(self, username):
+        """The recorded identity, or None when absent or malformed."""
+        item = self._get(self._subject_key(username))
+        if item is None:
+            return None
+        record = {'name_id': self._text(item, 'name_id'), 'groups': self._texts(item, 'groups'),
+                  'generation': self._text(item, 'generation')}
+        return record if all(v is not None for v in record.values()) else None
+
+    def put_subject(self, username, name_id, groups, generation, ttl):
+        self._call('put_item', Item={
+            'pk': {'S': self._subject_key(username)}, 'name_id': {'S': name_id},
+            'groups': {'L': [{'S': g} for g in groups]}, 'generation': {'S': generation},
+            'updated_at': {'N': str(int(time.time()))}, 'ttl': {'N': str(int(ttl))}})
+
+    def delete_subject(self, username):
+        self._call('delete_item', Key={'pk': {'S': self._subject_key(username)}})
+
+    def get_grant(self, marker):
+        """One stored session, or None when absent or malformed."""
+        item = self._get(self.grant_key(marker))
+        if item is None:
+            return None
+        record = {'subject': self._text(item, 'subject'), 'name_id': self._text(item, 'name_id'),
+                  'groups': self._texts(item, 'groups'), 'generation': self._text(item, 'generation'),
+                  'selected_role': self._text(item, 'selected_role'),
+                  'expires_at': self._number(item, 'expires_at'),
+                  'last_activity': self._number(item, 'last_activity')}
+        return record if all(v is not None for v in record.values()) else None
+
+    def put_grant(self, marker, *, subject, name_id, groups, generation, selected_role,
+                  expires_at, last_activity):
+        self._call('put_item', Item={
+            'pk': {'S': self.grant_key(marker)}, 'subject': {'S': subject},
+            'name_id': {'S': name_id}, 'groups': {'L': [{'S': g} for g in groups]},
+            'generation': {'S': generation}, 'selected_role': {'S': selected_role},
+            'expires_at': {'N': repr(float(expires_at))},
+            'last_activity': {'N': repr(float(last_activity))},
+            'ttl': {'N': str(int(math.ceil(expires_at)))}})
+
+    def touch_grant(self, marker, last_activity):
+        """Record activity on a grant that still exists; False when it does not
+        (a deleted grant is never recreated by an activity write)."""
+        try:
+            self._call('update_item', Key={'pk': {'S': self.grant_key(marker)}},
+                       UpdateExpression='SET last_activity = :a',
+                       ConditionExpression='attribute_exists(pk)',
+                       ExpressionAttributeValues={':a': {'N': repr(float(last_activity))}})
+        except SessionStoreError as exc:
+            if str(exc) == 'ConditionalCheckFailedException':
+                return False
+            raise
+        return True
+
+    def delete_grant(self, marker):
+        self._call('delete_item', Key={'pk': {'S': self.grant_key(marker)}})
+
+
 class SamlService(BaseService):
     # TTL (seconds) for a pending role-selection auth token
     _PENDING_AUTH_TTL = 300  # 5 minutes
@@ -594,6 +756,20 @@ class SamlService(BaseService):
     # an unattended browser, not a stolen cookie, which the hard ceiling bounds.
     _INPUT_IDLE_HEADER = 'X-Caldera-Input-Idle-Seconds'
     _MAX_GROUP_SESSIONS = 64
+    # Durable grants (policy ``session_store``; see SessionGrantStore). A
+    # browser's stored session is looked up at most this often per marker; a
+    # remembered grant is rechecked against the store this often (a sign-out,
+    # revocation or newer sign-in on another instance ends it here); activity
+    # is written this often per session. The SUBJECT record outlives the
+    # longest grant by the slack.
+    _STORE_RESTORE_INTERVAL = 30
+    _STORE_RECHECK_INTERVAL = 60
+    _STORE_ACTIVITY_INTERVAL = 60
+    _STORE_SUBJECT_SLACK = 3600
+    _STORE_BOOKKEEPING_LIMIT = 4096
+    # aiohttp_security.SessionIdentityPolicy's key: the identity core resolves.
+    _CORE_IDENTITY_KEY = 'AIOHTTP_SECURITY'
+    _UNREAD = object()
 
     # How long a consumed assertion is remembered when its own NotOnOrAfter
     # cannot be read. It must exceed any plausible assertion lifetime, because
@@ -1359,13 +1535,16 @@ class SamlService(BaseService):
         subject = info.get('name_id')
         if not isinstance(subject, str) or not subject:
             return
+        self._revoke_stored_owner(subject, except_username)
         auth = self.get_service('auth_svc')
         bindings = getattr(self, '_group_role_accounts', {})
         for username, (bound_subject, owned_user, may_delete) in list(bindings.items()):
             if bound_subject != subject or username == except_username:
                 continue
             getattr(self, '_group_role_identities', {}).pop(username, None)
-            getattr(self, '_group_role_session_markers', {}).pop(username, None)
+            self._identity_generations().pop(username, None)
+            ended = getattr(self, '_group_role_session_markers', {}).pop(username, None) or {}
+            self._forget_stored_identity(username, ended)
             if auth is None or auth.user_map.get(username) is owned_user:
                 if auth is None or not may_delete or not self._may_write_user(user_exists=True):
                     # Opt-outs prohibit account changes, not continued access
@@ -1377,6 +1556,38 @@ class SamlService(BaseService):
                 auth.user_map.pop(username)
             bindings.pop(username, None)
             getattr(self, '_group_role_denials', {}).pop(username, None)
+
+    def _revoke_stored_owner(self, name_id, except_username):
+        """The store's side of a revocation, which this process may never have
+        seen in memory (a restart): delete the SUBJECT of the username the
+        NAMEID names, unless it is the one being kept, and the NAMEID itself on
+        a full revocation."""
+        store = self._session_store()
+        if store is None:
+            return
+        try:
+            owner = store.get_name_owner(name_id)
+            if owner is not None and owner != except_username:
+                store.delete_subject(owner)
+            if except_username is None:
+                store.delete_name_owner(name_id)
+        except SessionStoreError as exc:
+            self.log.error('SAML revocation not recorded in the session store (%s); stored '
+                           'sessions end at their own deadlines', exc)
+
+    def _forget_stored_identity(self, username, markers):
+        """A revocation: delete the SUBJECT, which alone makes every grant
+        stored for it unrestorable, then the grants themselves."""
+        store = self._session_store()
+        if store is None:
+            return
+        try:
+            store.delete_subject(username)
+        except SessionStoreError as exc:
+            self.log.error('SAML identity for %s not deleted from the session store (%s); '
+                           'its stored sessions end at their own deadlines', username, exc)
+        for marker in markers:
+            self._forget_stored_grant(marker)
 
     def install_session_permissions(self, application):
         """Bound core permission checks to the current browser's selected role.
@@ -1498,11 +1709,15 @@ class SamlService(BaseService):
             if (username and session.get('saml_assertion_subject') == username
                     and isinstance(marker, str)):
                 getattr(self, '_group_role_session_markers', {}).get(username, {}).pop(marker, None)
+                await self._forget_stored_grant_async(marker)
         if (self._group_role_policy() is not None
                 and request.path not in ('/login', '/logout', '/enter')
                 and request.path != '/saml'
                 and not request.path.startswith(('/saml/', '/auth/saml/'))):
             from aiohttp_security import authorized_userid
+            # Before the core identity is resolved: after a restart it needs
+            # the account a stored session's restore recreates.
+            await self._restore_or_recheck(request)
             username = await authorized_userid(request)
             auth = self.get_service('auth_svc')
             if username in denials and auth is not None and auth.user_map.get(username) is denials[username]:
@@ -1521,10 +1736,257 @@ class SamlService(BaseService):
                     return web.json_response({'error': 'saml_reauthentication_required',
                                               'login_url': '/saml/login'}, status=401)
                 self._touch_group_session(request, username, session)
+                await self._record_activity(username, session)
                 scope = getattr(self, '_session_permission_scope', None)
                 if scope is not None:
                     scope.set((username, record))
         return await handler(request)
+
+    # ── durable grants (policy session_store) ──────────────────────────────
+    def _session_store(self):
+        """The policy's durable store, or None when it names none (process
+        memory only, exactly as before). A malformed entry yields a store whose
+        every call fails, so sign-in fails closed rather than silently losing
+        durability."""
+        policy = self._group_role_policy()
+        if not isinstance(policy, dict) or policy.get('session_store') is None:
+            return None
+        config = policy['session_store']
+        key = ((config.get('table'), config.get('region')) if isinstance(config, dict)
+               else (None, None))
+        cached = getattr(self, '_session_store_cache', None)
+        if cached is None or cached[0] != key:
+            cached = (key, SessionGrantStore(*key))
+            self._session_store_cache = cached
+        return cached[1]
+
+    def _bookkeeping(self, name):
+        store = getattr(self, name, None)
+        if store is None:
+            store = {}
+            setattr(self, name, store)
+        return store
+
+    def _identity_generations(self):
+        """username -> the generation of its canonical identity. A grant is
+        restorable only while its generation is the SUBJECT's."""
+        return self._bookkeeping('_group_identity_generations')
+
+    def _trim_bookkeeping(self, name, horizon):
+        marks = self._bookkeeping(name)
+        if len(marks) >= self._STORE_BOOKKEEPING_LIMIT:
+            cutoff = time.time() - horizon
+            for key in [k for k, t in marks.items() if t < cutoff]:
+                marks.pop(key, None)
+        return marks
+
+    @staticmethod
+    def _session_tag(marker):
+        return hashlib.sha256(marker.encode()).hexdigest()[:12]
+
+    def _forget_stored_grant(self, marker):
+        """Best effort: the generation, idle and ceiling checks bound a grant
+        a failed delete leaves behind."""
+        store = self._session_store()
+        if store is None:
+            return
+        try:
+            store.delete_grant(marker)
+        except SessionStoreError as exc:
+            self.log.warning('SAML session %s not deleted from the session store (%s)',
+                             self._session_tag(marker), exc)
+
+    async def _forget_stored_grant_async(self, marker):
+        if self._session_store() is not None:
+            await asyncio.to_thread(self._forget_stored_grant, marker)
+
+    async def _prior_subject(self, username, given):
+        """The stored identity a sign-in may continue, read only when this
+        process has none for the username (after a restart)."""
+        if given is not self._UNREAD:
+            return given
+        store = self._session_store()
+        if store is None or username in getattr(self, '_group_role_identities', {}):
+            return None
+        try:
+            return await asyncio.to_thread(store.get_subject, username)
+        except SessionStoreError as exc:
+            # A fresh generation: sessions stored earlier are not revived.
+            self.log.warning('SAML identity for %s not read from the session store (%s)',
+                             username, exc)
+            return None
+
+    async def _persist_subject(self, username):
+        """Record the canonical identity; False (sign-in fails) when a store is
+        configured and the write fails. Otherwise a later restart could restore
+        sessions under the identity this sign-in replaced."""
+        store = self._session_store()
+        if store is None:
+            return True
+        identity = getattr(self, '_group_role_identities', {}).get(username)
+        generation = self._identity_generations().get(username)
+        if not isinstance(identity, Mapping) or not generation:
+            return False
+        ttl = time.time() + self._GROUP_SESSION_MAX_LIFETIME_LIMIT + self._STORE_SUBJECT_SLACK
+        try:
+            # The owner first: a rename's old username stops being restorable
+            # before the new identity is recorded.
+            await asyncio.to_thread(store.put_name_owner, identity['name_id'], username, ttl)
+            await asyncio.to_thread(store.put_subject, username, identity['name_id'],
+                                    identity['groups'], generation, ttl)
+        except SessionStoreError as exc:
+            self.log.error('SAML identity for %s not recorded in the session store (%s); '
+                           'sign-in refused', username, exc)
+            return False
+        return True
+
+    async def _restore_or_recheck(self, request):
+        """With a durable store: restore this browser's session after a restart,
+        before anything resolves the cookie's core identity (that needs the
+        account a restore recreates), or recheck a remembered one against the
+        store. A store error never grants what memory would not."""
+        store = self._session_store()
+        if store is None or self._group_role_policy() is None:
+            return
+        from aiohttp_session import get_session
+        session = await get_session(request)
+        subject = session.get('saml_assertion_subject')
+        marker = session.get('saml_assertion_marker')
+        if not (isinstance(subject, str) and subject and isinstance(marker, str) and marker):
+            return
+        if marker in getattr(self, '_group_role_session_markers', {}).get(subject, {}):
+            await self._recheck_stored_grant(store, subject, marker)
+        else:
+            await self._restore_stored_grant(store, session, subject, marker)
+
+    async def _recheck_stored_grant(self, store, subject, marker):
+        """End a remembered session the store no longer backs: signed out,
+        revoked, or superseded by a sign-in on another instance."""
+        checked = self._trim_bookkeeping('_store_rechecked', self._STORE_RECHECK_INTERVAL)
+        now = time.time()
+        if now - checked.get(marker, 0) < self._STORE_RECHECK_INTERVAL:
+            return
+        checked[marker] = now
+        try:
+            grant = await asyncio.to_thread(store.get_grant, marker)
+            stored = await asyncio.to_thread(store.get_subject, subject)
+            owner = (await asyncio.to_thread(store.get_name_owner, stored['name_id'])
+                     if stored is not None else None)
+        except SessionStoreError as exc:
+            self.log.warning('SAML session %s not rechecked (%s)', self._session_tag(marker), exc)
+            return
+        generation = self._identity_generations().get(subject)
+        if (grant is not None and stored is not None and generation
+                and grant['generation'] == generation and stored['generation'] == generation
+                and grant['subject'] == subject and owner == subject):
+            return
+        markers = getattr(self, '_group_role_session_markers', {}).get(subject, {})
+        markers.pop(marker, None)
+        self._session_activity(subject).pop(marker, None)
+        self.log.info('SAML session ended for %s (session %s): no longer in the session store',
+                      subject, self._session_tag(marker))
+
+    def _stored_grant_refusal(self, grant, stored, owner, subject, now):
+        """Why a stored session may not be restored, or None. Every check a
+        live session passes in memory, against the policy in force now."""
+        if grant is None:
+            return 'no stored session'
+        if grant['subject'] != subject:
+            return 'stored for another subject'
+        if not self._live_group_expiry(grant['expires_at']):
+            return 'maximum lifetime reached'
+        if grant['expires_at'] > now + self._GROUP_SESSION_MAX_LIFETIME_LIMIT:
+            return 'deadline beyond the session ceiling'
+        idle_timeout = self._session_limits()[0]
+        if grant['last_activity'] > now + 60:
+            return 'activity recorded in the future'
+        if now - grant['last_activity'] > idle_timeout:
+            return f'idle for {int(now - grant["last_activity"])}s (limit {idle_timeout}s)'
+        if stored is None:
+            return 'no stored identity (revoked or expired)'
+        if owner != subject:
+            return 'its subject signed in under another username or was revoked'
+        if not grant['generation'] or grant['generation'] != stored['generation']:
+            return 'superseded by a later sign-in'
+        if grant['name_id'] != stored['name_id'] or tuple(grant['groups']) != tuple(stored['groups']):
+            return 'claims changed'
+        if grant['selected_role'] not in self._group_roles({'groups': list(grant['groups'])}):
+            return 'role no longer granted'
+        return None
+
+    async def _restore_stored_grant(self, store, session, subject, marker):
+        if session.get(self._CORE_IDENTITY_KEY) != subject:
+            return
+        if subject in getattr(self, '_group_role_denials', {}):
+            return
+        now = time.time()
+        attempts = self._trim_bookkeeping('_store_restore_attempts', self._STORE_RESTORE_INTERVAL)
+        key = SessionGrantStore.grant_key(marker)
+        if now - attempts.get(key, 0) < self._STORE_RESTORE_INTERVAL:
+            return
+        attempts[key] = now
+        try:
+            grant = await asyncio.to_thread(store.get_grant, marker)
+            stored = await asyncio.to_thread(store.get_subject, subject) if grant else None
+            owner = (await asyncio.to_thread(store.get_name_owner, stored['name_id'])
+                     if stored is not None else None)
+        except SessionStoreError as exc:
+            self.log.warning('SAML session %s not restored: session store unavailable (%s)',
+                             self._session_tag(marker), exc)
+            return
+        reason = self._stored_grant_refusal(grant, stored, owner, subject, now)
+        if reason is not None:
+            self.log.info('SAML session for %s not restored (session %s): %s',
+                          subject, self._session_tag(marker), reason)
+            return
+        # Rebuild the account, binding and canonical identity exactly as a
+        # sign-in with these claims would, under the policy in force now.
+        info = {'email': subject, 'name_id': grant['name_id'], 'groups': list(grant['groups']),
+                'authn_expires_at': grant['expires_at']}
+        if not await self._apply_group_role(info, grant['selected_role'], stored_subject=stored):
+            self.log.info('SAML session for %s not restored (session %s): the account could '
+                          'not be reapplied', subject, self._session_tag(marker))
+            return
+        canonical = getattr(self, '_group_role_identities', {}).get(subject)
+        markers = getattr(self, '_group_role_session_markers', {}).get(subject)
+        if (self._identity_generations().get(subject) != grant['generation']
+                or not self._current_group_account(canonical) or markers is None
+                or marker in markers):
+            return
+        while len(markers) >= self._MAX_GROUP_SESSIONS:
+            evicted = next(iter(markers))
+            markers.pop(evicted)
+            await self._forget_stored_grant_async(evicted)
+        markers[marker] = MappingProxyType({**canonical, 'selected_role': grant['selected_role'],
+                                            'expires_at': grant['expires_at']})
+        self._session_activity(subject)[marker] = min(grant['last_activity'], now)
+        self._bookkeeping('_store_rechecked')[marker] = now
+        self._bookkeeping('_store_activity_written')[marker] = now
+        self.log.info('SAML session restored for %s (session %s, role %s)', subject,
+                      self._session_tag(marker), grant['selected_role'])
+
+    async def _record_activity(self, username, session):
+        """Write the session's last activity, at most once a minute."""
+        store = self._session_store()
+        if store is None:
+            return
+        marker = session.get('saml_assertion_marker')
+        if (not isinstance(marker, str)
+                or marker not in getattr(self, '_group_role_session_markers', {}).get(username, {})):
+            return
+        last = self._session_activity(username).get(marker)
+        if not isinstance(last, (int, float)):
+            return
+        written = self._trim_bookkeeping('_store_activity_written', self._STORE_ACTIVITY_INTERVAL)
+        now = time.time()
+        if now - written.get(marker, 0) < self._STORE_ACTIVITY_INTERVAL:
+            return
+        written[marker] = now
+        try:
+            await asyncio.to_thread(store.touch_grant, marker, last)
+        except SessionStoreError as exc:
+            self.log.warning('SAML session %s activity not recorded (%s)',
+                             self._session_tag(marker), exc)
 
     def _session_limits(self):
         """(idle timeout, max lifetime) in seconds. The policy may tune both
@@ -1625,6 +2087,7 @@ class SamlService(BaseService):
         if self._reported_input_idle(request) is not None:
             # Only an explicit input report: opening this URL is not work.
             self._touch_group_session(request, record.get('subject'), session)
+            await self._record_activity(record.get('subject'), session)
         idle, _ = self._session_limits()
         last = self._session_activity(record.get('subject')).get(session.get('saml_assertion_marker'))
         now = time.time()
@@ -1635,7 +2098,7 @@ class SamlService(BaseService):
             'expires_at': int(record.get('expires_at') or now),
         }, headers=headers)
 
-    def _remember_group_identity(self, info):
+    def _remember_group_identity(self, info, stored=None):
         identities = getattr(self, '_group_role_identities', {})
         groups = tuple(sorted(set(info['groups'])))
         previous = identities.get(info['email'])
@@ -1645,7 +2108,19 @@ class SamlService(BaseService):
         identities[info['email']] = MappingProxyType({
             'subject': info['email'], 'name_id': info['name_id'], 'groups': groups})
         self._group_role_identities = identities
+        # A new generation ends every stored session of the identity replaced.
+        # The stored one continues only when this process had none (a restart)
+        # and the claims are unchanged: the durable form of the early return.
+        generation = None
+        if (previous is None and isinstance(stored, Mapping)
+                and stored.get('name_id') == info['name_id']
+                and tuple(stored.get('groups') or ()) == groups):
+            generation = stored.get('generation')
+        self._identity_generations()[info['email']] = (
+            generation if isinstance(generation, str) and generation else secrets.token_urlsafe(16))
         markers = getattr(self, '_group_role_session_markers', {})
+        for ended in markers.get(info['email']) or {}:
+            self._forget_stored_grant(ended)
         markers[info['email']] = {}
         self._group_role_session_markers = markers
         self._session_activity(info['email']).clear()
@@ -1722,6 +2197,7 @@ class SamlService(BaseService):
                 continue
             markers.pop(marker, None)
             activity.pop(marker, None)
+            self._forget_stored_grant(marker)
             self.log.info('SAML session ended for %s (session %s, role %s): %s', username,
                           hashlib.sha256(marker.encode()).hexdigest()[:12],
                           grant.get('selected_role'), reason)
@@ -1740,6 +2216,7 @@ class SamlService(BaseService):
         """Validate cookie proof independently of any alternate auth header."""
         from aiohttp_security import authorized_userid
         from aiohttp_session import get_session
+        await self._restore_or_recheck(request)
         username = await authorized_userid(request)
         session = await get_session(request)
         markers = getattr(self, '_group_role_session_markers', {}).get(username, {})
@@ -1760,22 +2237,49 @@ class SamlService(BaseService):
                 or not self._live_group_expiry(user_info.get('authn_expires_at'))):
             raise web.HTTPForbidden(text='Sign-in could not complete. Contact your administrator.')
         markers = self._group_role_session_markers[username]
+        dropped = []
         for stale, grant in list(markers.items()):
             if not self._live_group_expiry(grant.get('expires_at')):
                 markers.pop(stale, None)
+                dropped.append(stale)
         if (session.get('saml_assertion_subject') == username
                 and isinstance(session.get('saml_assertion_marker'), str)):
-            markers.pop(session.get('saml_assertion_marker'), None)
+            if markers.pop(session.get('saml_assertion_marker'), None) is not None:
+                dropped.append(session.get('saml_assertion_marker'))
         marker = secrets.token_urlsafe(32)
         while len(markers) >= self._MAX_GROUP_SESSIONS:
-            markers.pop(next(iter(markers)))
+            evicted = next(iter(markers))
+            markers.pop(evicted)
+            dropped.append(evicted)
         markers[marker] = MappingProxyType({**identity,
             'selected_role': user_info['selected_role'], 'expires_at': user_info['authn_expires_at']})
-        self._session_activity(username)[marker] = time.time()
+        now = time.time()
+        self._session_activity(username)[marker] = now
+        store = self._session_store()
+        if store is not None:
+            try:
+                await asyncio.to_thread(
+                    store.put_grant, marker, subject=username, name_id=identity['name_id'],
+                    groups=identity['groups'],
+                    generation=self._identity_generations().get(username) or '',
+                    selected_role=user_info['selected_role'],
+                    expires_at=user_info['authn_expires_at'], last_activity=now)
+            except SessionStoreError as exc:
+                # Fail closed: a session this process alone knows would end at
+                # the next restart, and the cookie must not carry its marker.
+                markers.pop(marker, None)
+                self._session_activity(username).pop(marker, None)
+                self.log.error('SAML session for %s not recorded in the session store (%s); '
+                               'sign-in refused', username, exc)
+                raise web.HTTPForbidden(text='Sign-in could not complete. Contact your administrator.')
+            self._bookkeeping('_store_rechecked')[marker] = now
+            self._bookkeeping('_store_activity_written')[marker] = now
+            for ended in dropped:
+                await self._forget_stored_grant_async(ended)
         session['saml_assertion_marker'] = marker
         session['saml_assertion_subject'] = username
 
-    async def _apply_group_role(self, info, role):
+    async def _apply_group_role(self, info, role, *, stored_subject=_UNREAD):
         subject = info.get('name_id')
         if not isinstance(subject, str) or not subject.strip():
             return False
@@ -1798,6 +2302,7 @@ class SamlService(BaseService):
         # A NameID's former usernames must not retain sessions after a rename,
         # including when the new username is provisioned with a lower role.
         self._revoke_owned_group_account(info, except_username=username)
+        stored = await self._prior_subject(username, stored_subject)
         # Core Caldera only understands APP, RED and BLUE. Keep the application
         # roles separate: never place ADMIN/REPORT in Access enum permissions.
         eligible = {permission for granted in roles for permission in self._role_permissions(granted)}
@@ -1817,8 +2322,8 @@ class SamlService(BaseService):
             if owned:
                 getattr(self, '_group_role_denials', {}).pop(username, None)
             if isinstance(subject, str) and subject:
-                self._remember_group_identity(info)
-            return True
+                self._remember_group_identity(info, stored)
+            return await self._persist_subject(username)
         if not self._may_write_user(user_exists=existing is not None):
             self._revoke_owned_group_account(info)
             return False
@@ -1835,8 +2340,8 @@ class SamlService(BaseService):
                 bindings[username] = (subject, updated, existing is None or bool(owned and binding[2]))
                 self._group_role_accounts = bindings
                 getattr(self, '_group_role_denials', {}).pop(username, None)
-                self._remember_group_identity(info)
-            return True
+                self._remember_group_identity(info, stored)
+            return await self._persist_subject(username)
         except Exception:
             self.log.error('Could not apply SAML group role for %r', username)
             self._revoke_owned_group_account(info)
