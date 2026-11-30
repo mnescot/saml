@@ -53,6 +53,8 @@ class FakeDynamo:
         self.items = {}
         self.calls = []
         self.threads = []
+        # pk prefix -> callable run once, right after that item is read
+        self.after_read = {}
         # (operation, pk prefix or None) -> exception factory
         self.failures = {}
 
@@ -70,11 +72,28 @@ class FakeDynamo:
         assert ConsistentRead is True
         self._enter('get_item', Key['pk']['S'])
         item = self.items.get(Key['pk']['S'])
-        return {'Item': copy.deepcopy(item)} if item is not None else {}
+        result = {'Item': copy.deepcopy(item)} if item is not None else {}
+        for prefix in [p for p in self.after_read if Key['pk']['S'].startswith(p)]:
+            self.after_read.pop(prefix)()
+        return result
 
-    def put_item(self, TableName, Item):
+    @staticmethod
+    def _failed(operation):
+        return ClientError({'Error': {'Code': 'ConditionalCheckFailedException',
+                                      'Message': 'The conditional request failed'}}, operation)
+
+    def put_item(self, TableName, Item, ConditionExpression=None, ExpressionAttributeValues=None):
         self.table = TableName
         self._enter('put_item', Item['pk']['S'])
+        current = self.items.get(Item['pk']['S'])
+        if ConditionExpression == 'attribute_not_exists(pk)':
+            if current is not None:
+                raise self._failed('PutItem')
+        elif ConditionExpression == 'generation = :g':
+            if current is None or current.get('generation') != ExpressionAttributeValues[':g']:
+                raise self._failed('PutItem')
+        else:
+            assert ConditionExpression is None, ConditionExpression
         self.items[Item['pk']['S']] = copy.deepcopy(Item)
         return {}
 
@@ -90,9 +109,15 @@ class FakeDynamo:
         self.items[Key['pk']['S']]['last_activity'] = ExpressionAttributeValues[':a']
         return {}
 
-    def delete_item(self, TableName, Key):
+    def delete_item(self, TableName, Key, ConditionExpression=None, ExpressionAttributeValues=None):
         self.table = TableName
         self._enter('delete_item', Key['pk']['S'])
+        current = self.items.get(Key['pk']['S'])
+        if ConditionExpression is not None:
+            assert ConditionExpression == 'last_activity <= :c', ConditionExpression
+            cutoff = float(ExpressionAttributeValues[':c']['N'])
+            if current is None or float(current['last_activity']['N']) > cutoff:
+                raise self._failed('DeleteItem')
         self.items.pop(Key['pk']['S'], None)
         return {}
 
@@ -349,21 +374,23 @@ def test_a_sign_in_after_a_revocation_does_not_revive_earlier_sessions():
     assert request(svc3, auth3, old, clock) == 401
 
 
-def test_a_restore_never_replaces_another_live_sign_in_here():
-    # Blue/green: green signed the subject in itself; a cookie blue issued
-    # under a changed-claims sign-in must not make green mint a generation
-    # that ends blue's sessions.
+def test_a_restore_continues_the_stored_generation_over_a_stale_local_one():
+    # Blue/green: green remembers an older sign-in; blue's newer one (changed
+    # claims) is the stored identity. Green restores blue's cookie under the
+    # stored generation, writes nothing, and its own superseded session ends.
     fake, clock = FakeDynamo(), Clock()
     green, green_auth = stored_service(fake)
     green_cookie = sign_in(green, clock, groups=('A', 'R'))
     blue, _ = stored_service(fake)
     blue_cookie = sign_in(blue, clock, role='blue', groups=('B',))
-    generation = fake.items['SUBJECT#' + EMAIL]['generation']
-    assert request(green, green_auth, dict(blue_cookie), clock) == 401
-    assert fake.items['SUBJECT#' + EMAIL]['generation'] == generation
+    subject = copy.deepcopy(fake.items['SUBJECT#' + EMAIL])
+    assert request(green, green_auth, dict(blue_cookie), clock) == 200
+    assert fake.items['SUBJECT#' + EMAIL] == subject
+    assert green._identity_generations()[EMAIL] == subject['generation']['S']
+    assert request(green, green_auth, dict(green_cookie), clock) == 401
     svc3, auth3 = restart(fake, clock)
-    assert request(svc3, auth3, blue_cookie, clock) == 200
-    assert request(svc3, auth3, green_cookie, clock) == 401
+    assert request(svc3, auth3, dict(blue_cookie), clock) == 200
+    assert request(svc3, auth3, dict(green_cookie), clock) == 401
 
 
 def test_a_rename_ends_the_old_usernames_stored_sessions():
@@ -678,13 +705,17 @@ def test_each_restore_refusal(grant_changes, stored, owner, reason):
     assert (got is None) if reason is None else (got is not None and reason in got), got
 
 
-def test_a_restore_fails_closed_when_the_identity_cannot_be_rerecorded():
+def test_a_restore_writes_nothing():
+    # Codex P1 on #15: a restore's writes could reinstate an identity another
+    # instance had replaced since the restore read it.
     fake, clock = FakeDynamo(), Clock()
     svc, _ = stored_service(fake)
     cookie = sign_in(svc, clock)
-    fake.failures[('put_item', 'SUBJECT#')] = throttled
     svc2, auth2 = restart(fake, clock)
-    assert request(svc2, auth2, cookie, clock) == 401
+    fake.failures[('put_item', None)] = throttled
+    puts = fake.count('put_item')
+    assert request(svc2, auth2, cookie, clock) == 200
+    assert fake.count('put_item') == puts
 
 
 # ── Codex on #15 ─────────────────────────────────────────────────────────────
@@ -802,3 +833,85 @@ def test_an_identity_this_process_invalidated_does_not_continue_the_stored_gener
         svc._remember_group_identity({'email': EMAIL, 'name_id': 'stable-subject',
                                       'groups': ['A', 'R']}, stored)
     assert svc._identity_generations()[EMAIL] != generation
+
+
+
+# ── Codex on #15, second review ──────────────────────────────────────────────
+def test_a_restore_cannot_undo_a_downgrade_completed_while_it_ran():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    admin_cookie = sign_in(svc, clock, role='admin', groups=('A',))
+    green, green_auth = restart(fake, clock)
+
+    def blue_downgrades():
+        # Blue completes a blue-only sign-in after green read the records.
+        blue, _ = stored_service(fake)
+        sign_in(blue, clock, role='blue', groups=('B',))
+
+    fake.after_read['NAMEID#'] = blue_downgrades
+    assert request(green, green_auth, dict(admin_cookie), clock) == 401
+    stored = fake.items['SUBJECT#' + EMAIL]
+    assert stored['groups'] == {'L': [{'S': 'B'}]}
+    fresh, fresh_auth = restart(fake, clock)
+    assert request(fresh, fresh_auth, dict(admin_cookie), clock) == 401
+
+
+def test_a_sign_in_cannot_overwrite_an_identity_changed_since_it_read_it():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    sign_in(svc, clock)
+    # A revocation on another instance lands between this sign-in's read
+    # and its write.
+    fake.after_read['SUBJECT#'] = lambda: fake.items.pop('SUBJECT#' + EMAIL)
+    info = {'email': EMAIL, 'name_id': 'stable-subject', 'groups': ['A', 'R']}
+    with patch('time.time', clock):
+        assert not asyncio.run(svc._apply_group_role(info, 'red'))
+    svc._store_drain()
+    assert 'SUBJECT#' + EMAIL not in fake.items
+
+
+IDLE = {**POLICY, 'session_idle_timeout_seconds': 3600}
+
+
+def test_activity_elsewhere_keeps_the_session_alive_here():
+    # Codex P2 on #15: blue's stale local clock ended a session green kept active.
+    fake, clock = FakeDynamo(), Clock()
+    blue, blue_auth = stored_service(fake, policy=IDLE)
+    cookie = sign_in(blue, clock)
+    green, green_auth = restart(fake, clock, policy=IDLE)
+    assert request(green, green_auth, dict(cookie), clock) == 200
+    for _ in range(5):                                   # green only, 4 h of work
+        clock.now += 50 * 60
+        assert request(green, green_auth, dict(cookie), clock, headers=TYPING) == 200
+    assert request(blue, blue_auth, dict(cookie), clock) == 200
+    assert len(fake.grants()) == 1
+
+
+def test_near_its_idle_limit_an_instance_checks_the_store_before_ending():
+    fake, clock = FakeDynamo(), Clock()
+    blue, blue_auth = stored_service(fake, policy=IDLE)
+    cookie = sign_in(blue, clock)
+    green, green_auth = restart(fake, clock, policy=IDLE)
+    assert request(green, green_auth, dict(cookie), clock) == 200
+    clock.now += 3590
+    assert request(blue, blue_auth, dict(cookie), clock) == 200      # rechecked just now
+    clock.now += 5
+    assert request(green, green_auth, dict(cookie), clock, headers=TYPING) == 200
+    clock.now += 15                                                 # inside blue's recheck interval
+    assert request(blue, blue_auth, dict(cookie), clock) == 200
+
+
+def test_an_idle_end_here_keeps_a_grant_active_elsewhere():
+    fake, clock = FakeDynamo(), Clock()
+    blue, blue_auth = stored_service(fake, policy=IDLE)
+    cookie = sign_in(blue, clock)
+    green, green_auth = restart(fake, clock, policy=IDLE)
+    assert request(green, green_auth, dict(cookie), clock) == 200
+    clock.now += 3000
+    assert request(green, green_auth, dict(cookie), clock, headers=TYPING) == 200
+    clock.now += 700
+    fake.failures[('get_item', None)] = throttled                  # blue cannot recheck
+    assert request(blue, blue_auth, dict(cookie), clock) == 401     # idle by blue's own clock
+    fake.failures.clear()
+    assert len(fake.grants()) == 1                                  # but active on green
+    assert request(green, green_auth, dict(cookie), clock) == 200
