@@ -11,6 +11,7 @@ import asyncio
 import copy
 import json
 import sys
+import time
 import threading
 import types
 from types import SimpleNamespace
@@ -384,8 +385,10 @@ def test_a_restore_continues_the_stored_generation_over_a_stale_local_one():
     blue, _ = stored_service(fake)
     blue_cookie = sign_in(blue, clock, role='blue', groups=('B',))
     subject = copy.deepcopy(fake.items['SUBJECT#' + EMAIL])
+    writes = sum(fake.count(op) for op in ('put_item', 'update_item', 'delete_item'))
     assert request(green, green_auth, dict(blue_cookie), clock) == 200
     assert fake.items['SUBJECT#' + EMAIL] == subject
+    assert sum(fake.count(op) for op in ('put_item', 'update_item', 'delete_item')) == writes
     assert green._identity_generations()[EMAIL] == subject['generation']['S']
     assert request(green, green_auth, dict(green_cookie), clock) == 401
     svc3, auth3 = restart(fake, clock)
@@ -537,14 +540,18 @@ def test_an_activity_write_never_recreates_a_deleted_session():
 
 
 # ── store errors ─────────────────────────────────────────────────────────────
-def test_a_store_read_error_restores_nothing():
+def test_a_store_read_error_restores_nothing_and_keeps_the_cookie():
     fake, clock = FakeDynamo(), Clock()
     svc, _ = stored_service(fake)
     cookie = sign_in(svc, clock)
     fake.failures[('get_item', None)] = unreachable
     svc2, auth2 = restart(fake, clock)
-    assert request(svc2, auth2, dict(cookie), clock) == 401
+    assert request(svc2, auth2, cookie, clock) == 503
     assert EMAIL not in auth2.user_map
+    assert 'saml_assertion_marker' in cookie                 # retried, not signed out
+    fake.failures.clear()
+    clock.now += 6
+    assert request(svc2, auth2, cookie, clock) == 200
 
 
 def test_a_store_read_error_keeps_memorys_decision():
@@ -559,19 +566,31 @@ def test_a_store_read_error_keeps_memorys_decision():
 
 
 def test_restores_are_rate_limited_per_session():
+    # An outage is retried after 5 s (503 meanwhile, no reads); a refusal
+    # after 30 s.
     fake, clock = FakeDynamo(), Clock()
     svc, _ = stored_service(fake)
     cookie = sign_in(svc, clock)
     fake.failures[('get_item', None)] = throttled
     svc2, auth2 = restart(fake, clock)
-    assert request(svc2, auth2, dict(cookie), clock) == 401
+    assert request(svc2, auth2, dict(cookie), clock) == 503
     reads = fake.count('get_item')
     fake.failures.clear()
+    clock.now += 3
+    assert request(svc2, auth2, dict(cookie), clock) == 503
+    assert fake.count('get_item') == reads
+    clock.now += 3
+    assert request(svc2, auth2, dict(cookie), clock) == 200
+    refused = {**cookie, 'saml_assertion_marker': 'not-a-stored-session'}
+    svc3, auth3 = restart(fake, clock)
+    assert request(svc3, auth3, dict(refused), clock) == 401
+    reads = fake.count('get_item')
     clock.now += 10
-    assert request(svc2, auth2, dict(cookie), clock) == 401           # not retried yet
+    request(svc3, auth3, dict(refused), clock)
     assert fake.count('get_item') == reads
     clock.now += 21
-    assert request(svc2, auth2, dict(cookie), clock) == 200
+    request(svc3, auth3, dict(refused), clock)
+    assert fake.count('get_item') > reads
 
 
 def test_a_sign_out_on_another_instance_ends_the_session_here():
@@ -969,10 +988,158 @@ def test_a_restore_cannot_complete_across_a_revocation_and_new_sign_in_while_it_
     assert request(green, green_auth, dict(cookie), clock) == 401
 
 
-def test_a_restore_fails_closed_when_the_second_read_fails():
+def test_a_failed_second_read_restores_nothing():
     fake, clock = FakeDynamo(), Clock()
     svc, _ = stored_service(fake)
     cookie = sign_in(svc, clock)
     green, green_auth = restart(fake, clock)
     fake.after_read['NAMEID#'] = lambda: fake.failures.__setitem__(('get_item', 'SUBJECT#'), throttled)
+    assert request(green, green_auth, dict(cookie), clock) == 503
+    assert cookie['saml_assertion_marker'] not in green._group_role_session_markers.get(EMAIL, {})
+
+
+# ── Codex on #15, third review ───────────────────────────────────────────────
+def test_a_refused_restore_deletes_nothing_for_a_rename_completed_while_it_ran():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+
+    def blue_renames():
+        fake.failures[('delete_item', None)] = throttled
+        blue, _ = stored_service(fake)
+        sign_in(blue, clock, email='renamed@example.org')
+        fake.failures.clear()
+
+    fake.after_read['NAMEID#'] = blue_renames
     assert request(green, green_auth, dict(cookie), clock) == 401
+    assert 'SUBJECT#renamed@example.org' in fake.items       # the newer identity survives
+
+
+def test_a_restore_that_cannot_rebuild_the_account_revokes_nothing_durable():
+    fake, clock = FakeDynamo(), Clock()
+    blue, blue_auth = stored_service(fake)
+    cookie = sign_in(blue, clock)
+    green, green_auth = restart(fake, clock, provisioning=False)
+    assert request(green, green_auth, dict(cookie), clock) == 401
+    assert 'SUBJECT#' + EMAIL in fake.items and [k for k in fake.items if k.startswith('NAMEID#')]
+    clock.now += 61
+    assert request(blue, blue_auth, dict(cookie), clock) == 200
+
+
+def test_a_sign_in_here_during_a_restore_is_not_reconciled_away():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    newer = types.MappingProxyType({'subject': EMAIL, 'name_id': 'stable-subject', 'groups': ('B',)})
+
+    def green_signs_in():                        # its own sign-in completes meanwhile
+        green._group_role_identities = {**getattr(green, '_group_role_identities', {}), EMAIL: newer}
+        green._identity_generations()[EMAIL] = 'newer-generation'
+
+    fake.after_read['NAMEID#'] = green_signs_in
+    assert request(green, green_auth, dict(cookie), clock) == 401
+    assert green._group_role_identities[EMAIL] is newer
+    assert green._identity_generations()[EMAIL] == 'newer-generation'
+
+
+def test_a_revocation_here_during_a_restore_is_not_undone():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    fake.after_read['NAMEID#'] = lambda: green._revoke_owned_group_account(
+        {'email': EMAIL, 'name_id': 'stable-subject', 'groups': []}, durable=False)
+    assert request(green, green_auth, dict(cookie), clock) == 401
+    assert EMAIL not in green_auth.user_map
+
+
+def _concurrent(svc, auth, cookie, clock, count):
+    """``count`` requests with one cookie through the real guard, at once."""
+    async def authorized_userid(_request):
+        identity = cookie.get('AIOHTTP_SECURITY')
+        return identity if identity in auth.user_map else None
+
+    async def handler(_request):
+        if await authorized_userid(_request) is None:
+            return web.Response(status=401)
+        return web.Response(text='ok')
+
+    security = types.ModuleType('aiohttp_security')
+    security.authorized_userid = authorized_userid
+    sessions = types.ModuleType('aiohttp_session')
+    sessions.get_session = AsyncMock(side_effect=lambda _r: _Cookie(cookie))
+
+    async def run():
+        requests = [SimpleNamespace(path='/plugins/infosec_agent/api/status', method='GET',
+                                    headers={'Accept': 'application/json'}) for _ in range(count)]
+        return await asyncio.gather(*(svc.guard_group_session(r, handler) for r in requests))
+
+    with patch('time.time', clock), \
+            patch.dict(sys.modules, {'aiohttp_security': security, 'aiohttp_session': sessions}):
+        responses = asyncio.run(run())
+    svc._store_drain()
+    return [r.status for r in responses]
+
+
+def test_concurrent_requests_with_one_cookie_share_one_restore():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    grants_read = fake.count('get_item', 'GRANT#')
+    # The first restore pauses in its re-read, the account already rebuilt.
+    reads = {'subject': 0}
+
+    def slow_second_subject_read():
+        reads['subject'] += 1
+        time.sleep(0.3)
+
+    fake.after_read['NAMEID#'] = lambda: fake.after_read.__setitem__('SUBJECT#', slow_second_subject_read)
+    assert _concurrent(green, green_auth, cookie, clock, 3) == [200, 200, 200]
+    assert 'saml_assertion_marker' in cookie
+    assert fake.count('get_item', 'GRANT#') - grants_read == 1
+
+
+def test_the_session_status_endpoint_asks_for_a_retry_during_an_outage():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    svc2, auth2 = restart(fake, clock)
+    fake.failures[('get_item', None)] = unreachable
+
+    async def authorized_userid(_request):
+        return None
+
+    security = types.ModuleType('aiohttp_security')
+    security.authorized_userid = authorized_userid
+    sessions = types.ModuleType('aiohttp_session')
+    sessions.get_session = AsyncMock(side_effect=lambda _r: _Cookie(cookie))
+    with patch('time.time', clock), \
+            patch.dict(sys.modules, {'aiohttp_security': security, 'aiohttp_session': sessions}):
+        response = asyncio.run(svc2.saml_session_status_handler(
+            SimpleNamespace(method='GET', headers={'Accept': 'application/json'})))
+    assert response.status == 503 and response.headers['Retry-After'] == '5'
+
+
+def test_an_outage_answers_a_page_load_with_a_retrying_page():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    svc2, auth2 = restart(fake, clock)
+    fake.failures[('get_item', None)] = unreachable
+    assert request(svc2, auth2, cookie, clock, path='/', headers={'Accept': 'text/html'}) == 503
+    assert 'saml_assertion_marker' in cookie
+
+
+def test_a_restore_evicts_only_locally():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    first, second = sign_in(svc, clock), sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    green._MAX_GROUP_SESSIONS = 1
+    assert request(green, green_auth, dict(first), clock) == 200
+    assert request(green, green_auth, dict(second), clock) == 200     # evicts the first here
+    assert len(fake.grants()) == 2
+
