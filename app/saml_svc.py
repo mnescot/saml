@@ -573,8 +573,10 @@ class SamlService(BaseService):
     # TTL (seconds) for a pending role-selection auth token
     _PENDING_AUTH_TTL = 300  # 5 minutes
     # A selected-role session ends after this long with no signed-in request
-    # that reflects user activity (sliding; see _touch_group_session).
-    _GROUP_SESSION_IDLE_TIMEOUT = 3600
+    # that reflects user activity (sliding; see _touch_group_session). The
+    # whole 8-hour ceiling by default: only the daily limit ends a working
+    # session (operator, 2026-11-30); a policy may shorten it to 5 minutes.
+    _GROUP_SESSION_IDLE_TIMEOUT = 28800
     # Hard ceiling from sign-in, however active the user is: entitlements
     # (directory group membership) are re-read from a fresh assertion at least
     # this often, so a group removal takes effect within it. One working day;
@@ -1535,7 +1537,9 @@ class SamlService(BaseService):
             if isinstance(value, bool) or not isinstance(value, int):
                 return default
             return max(low, min(value, high))
-        idle = bounded('session_idle_timeout_seconds', self._GROUP_SESSION_IDLE_TIMEOUT, 300, 14400)
+        # The idle window may run up to the whole 8-hour ceiling: the operator
+        # chose a working-day session with no inactivity sign-out (2026-11-30).
+        idle = bounded('session_idle_timeout_seconds', self._GROUP_SESSION_IDLE_TIMEOUT, 300, 28800)
         lifetime = bounded('session_max_lifetime_seconds', self._GROUP_SESSION_MAX_LIFETIME, 3600,
                            self._GROUP_SESSION_MAX_LIFETIME_LIMIT)
         # The ceiling is the administrator's revalidation interval; an idle
