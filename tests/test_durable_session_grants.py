@@ -1217,3 +1217,111 @@ def test_forced_rechecks_are_throttled_during_an_outage():
     clock.now += 5
     request(svc, auth, dict(cookie), clock)
     assert fake.count('get_item') - reads == 2
+
+
+# ── Codex on #15, fourth review ──────────────────────────────────────────────
+def _concurrent_cookies(svc, auth, cookies, clock):
+    """One request per cookie through the real guard, all at once."""
+    async def authorized_userid(_request):
+        identity = _request.cookie.get('AIOHTTP_SECURITY')
+        return identity if identity in auth.user_map else None
+
+    async def handler(_request):
+        return web.Response(status=401 if await authorized_userid(_request) is None else 200)
+
+    security = types.ModuleType('aiohttp_security')
+    security.authorized_userid = authorized_userid
+    sessions = types.ModuleType('aiohttp_session')
+    sessions.get_session = AsyncMock(side_effect=lambda r: _Cookie(r.cookie))
+
+    async def run():
+        requests = [SimpleNamespace(path='/plugins/infosec_agent/api/status', method='GET',
+                                    headers={'Accept': 'application/json'}, cookie=jar)
+                    for jar in cookies]
+        return await asyncio.gather(*(svc.guard_group_session(r, handler) for r in requests))
+
+    with patch('time.time', clock), \
+            patch.dict(sys.modules, {'aiohttp_security': security, 'aiohttp_session': sessions}):
+        responses = asyncio.run(run())
+    svc._store_drain()
+    return [r.status for r in responses]
+
+
+def _pause_first_reread(fake):
+    # The first restore pauses in its re-read, the account already rebuilt,
+    # while the second browser's restore takes its snapshot and reads.
+    fake.after_read['NAMEID#'] = lambda: fake.after_read.__setitem__(
+        'SUBJECT#', lambda: time.sleep(0.3))
+
+
+def test_two_browsers_restoring_at_once_both_keep_their_sessions():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    first, second = sign_in(svc, clock), sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    _pause_first_reread(fake)
+    assert _concurrent_cookies(green, green_auth, [first, second], clock) == [200, 200]
+    assert 'saml_assertion_marker' in first and 'saml_assertion_marker' in second
+
+
+def test_a_changed_claims_sign_in_here_during_a_restore_still_stands_it_down():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+
+    def green_signs_in_with_other_claims():
+        newer = types.MappingProxyType({'subject': EMAIL, 'name_id': 'stable-subject', 'groups': ('B',)})
+        green._group_role_identities = {**getattr(green, '_group_role_identities', {}), EMAIL: newer}
+        green._group_role_accounts = {EMAIL: ('stable-subject', green_auth.User(EMAIL, 'x', ('blue', 'app')), True)}
+        green_auth.user_map[EMAIL] = green._group_role_accounts[EMAIL][1]
+        green._identity_generations()[EMAIL] = fake.items['SUBJECT#' + EMAIL]['generation']['S']
+
+    fake.after_read['NAMEID#'] = green_signs_in_with_other_claims
+    assert request(green, green_auth, dict(cookie), clock) == 401
+
+
+def _appears_here_during_reads(fake, green, green_auth, *, username=EMAIL, groups=('A', 'R'),
+                               generation=None):
+    """A live identity for the subject's NameID appears on green mid-restore."""
+    def sign_in_here():
+        identity = types.MappingProxyType({'subject': username, 'name_id': 'stable-subject',
+                                           'groups': groups})
+        user = green_auth.User(username, 'x', ('red', 'blue', 'app'))
+        green_auth.user_map[username] = user
+        green._group_role_accounts = {username: ('stable-subject', user, True)}
+        green._group_role_identities = {username: identity}
+        green._group_role_session_markers = {username: {}}      # as a sign-in leaves it
+        green._identity_generations()[username] = (
+            generation or fake.items['SUBJECT#' + EMAIL]['generation']['S'])
+    fake.after_read['NAMEID#'] = sign_in_here
+
+
+def test_a_same_claims_sign_in_here_under_a_new_generation_still_stands_a_restore_down():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    _appears_here_during_reads(fake, green, green_auth, generation='a-newer-generation')
+    assert request(green, green_auth, dict(cookie), clock) == 401
+    assert green._identity_generations()[EMAIL] == 'a-newer-generation'
+
+
+def test_a_rename_here_during_a_restore_still_stands_it_down():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    _appears_here_during_reads(fake, green, green_auth, username='renamed@example.org')
+    assert request(green, green_auth, dict(cookie), clock) == 401
+    assert 'renamed@example.org' in green._group_role_identities
+
+
+def test_the_same_identity_appearing_here_during_a_restore_is_compatible():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    _appears_here_during_reads(fake, green, green_auth)
+    assert request(green, green_auth, dict(cookie), clock) == 200
+

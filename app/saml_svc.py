@@ -2131,7 +2131,7 @@ class SamlService(BaseService):
             return 'unavailable'
         reason = self._stored_grant_refusal(grant, stored, owner, subject, now)
         if reason is None:
-            reason = self._local_restore_conflict(subject, grant['name_id'], before,
+            reason = self._local_restore_conflict(subject, grant, before,
                                                   before_generations, before_epochs)
         if reason is not None:
             self.log.info('SAML session for %s not restored (session %s): %s',
@@ -2184,14 +2184,17 @@ class SamlService(BaseService):
         return 'restored'
 
 
-    def _local_restore_conflict(self, subject, name_id, before, before_generations, before_epochs):
+    def _local_restore_conflict(self, subject, grant, before, before_generations, before_epochs):
         """Why this process's own state rules a restore out, or None.
 
         State that predates the restore's reads is older than them: a stale
         local identity for the subject, or a live binding of the same subject
         under another username, gives way exactly as on a sign-in. State that
         changed while the reads were in flight may be newer, so the restore
-        stands down rather than reconcile it away."""
+        stands down rather than reconcile it away, unless it is the very
+        identity this restore read (another browser's restore of it, or a
+        sign-in with the same claims continuing it)."""
+        name_id = grant['name_id']
         identities = getattr(self, '_group_role_identities', {})
         generations = self._identity_generations()
         # A revocation here (which is also what sets a denial) bumps the epoch.
@@ -2202,6 +2205,13 @@ class SamlService(BaseService):
         for name in names:
             if (identities.get(name) is not before.get(name)
                     or generations.get(name) != before_generations.get(name)):
+                current = identities.get(name)
+                if (self._current_group_account(current)
+                        and current.get('subject') == subject
+                        and current.get('name_id') == name_id
+                        and tuple(current.get('groups') or ()) == tuple(grant['groups'])
+                        and generations.get(name) == grant['generation']):
+                    continue    # the same durable identity, rebuilt meanwhile
                 return 'signed in here during the restore'
         return None
 
