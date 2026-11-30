@@ -915,3 +915,64 @@ def test_an_idle_end_here_keeps_a_grant_active_elsewhere():
     fake.failures.clear()
     assert len(fake.grants()) == 1                                  # but active on green
     assert request(green, green_auth, dict(cookie), clock) == 200
+
+
+def test_a_restore_cannot_complete_for_a_username_renamed_while_it_ran():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+
+    def blue_renames():
+        fake.failures[('delete_item', None)] = throttled   # the old SUBJECT stays
+        blue, _ = stored_service(fake)
+        sign_in(blue, clock, email='renamed@example.org')
+        fake.failures.clear()
+
+    fake.after_read['NAMEID#'] = blue_renames
+    assert request(green, green_auth, dict(cookie), clock) == 401
+    assert 'SUBJECT#' + EMAIL in fake.items                 # only the owner moved
+
+
+def test_a_ceiling_end_deletes_the_grant_however_recent_its_activity():
+    # The sweep in current_group_identity ends every session of the subject
+    # past its ceiling; that delete must not wait for the grant to look idle.
+    fake, clock = FakeDynamo(), Clock()
+    svc, auth = stored_service(fake, policy=IDLE)
+    first = sign_in(svc, clock)
+    first_key = SAML.SessionGrantStore.grant_key(first['saml_assertion_marker'])
+    for _ in range(4):                     # the first in use for 3 h 20 min
+        clock.now += 50 * 60
+        assert request(svc, auth, first, clock, headers=TYPING) == 200
+    second = sign_in(svc, clock)
+    for _ in range(6):                     # both in use until past the first's ceiling
+        clock.now += 50 * 60
+        request(svc, auth, first, clock, headers=TYPING)
+        assert request(svc, auth, second, clock, headers=TYPING) == 200
+    assert first_key not in fake.items and len(fake.grants()) == 1
+
+
+def test_a_restore_cannot_complete_across_a_revocation_and_new_sign_in_while_it_ran():
+    # Same claims and owner afterwards; only the generation tells them apart.
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+
+    def blue_revokes_and_signs_in_again():
+        blue, _ = stored_service(fake)
+        blue._revoke_owned_group_account({'email': EMAIL, 'name_id': 'stable-subject', 'groups': []})
+        blue._store_drain()
+        sign_in(blue, clock)
+
+    fake.after_read['NAMEID#'] = blue_revokes_and_signs_in_again
+    assert request(green, green_auth, dict(cookie), clock) == 401
+
+
+def test_a_restore_fails_closed_when_the_second_read_fails():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    green, green_auth = restart(fake, clock)
+    fake.after_read['NAMEID#'] = lambda: fake.failures.__setitem__(('get_item', 'SUBJECT#'), throttled)
+    assert request(green, green_auth, dict(cookie), clock) == 401
