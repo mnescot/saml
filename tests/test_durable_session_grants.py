@@ -613,7 +613,7 @@ def test_a_rename_elsewhere_ends_the_old_username_here():
     cookie = sign_in(blue, clock)
     green, green_auth = restart(fake, clock)
     assert request(green, green_auth, cookie, clock) == 200
-    fake.failures[('delete_item', 'SUBJECT#')] = throttled    # only the NAMEID moves
+    fake.failures[('delete_item', None)] = throttled    # only the NAMEID moves
     sign_in(blue, clock, email='renamed@example.org')
     fake.failures.clear()
     clock.now += 61
@@ -671,4 +671,13 @@ def test_each_restore_refusal(grant_changes, stored, owner, reason):
     with patch('time.time', clock):
         got = svc._stored_grant_refusal(grant, stored, owner, EMAIL, clock.now)
     assert (got is None) if reason is None else (got is not None and reason in got), got
+
+
+def test_a_restore_fails_closed_when_the_identity_cannot_be_rerecorded():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    fake.failures[('put_item', 'SUBJECT#')] = throttled
+    svc2, auth2 = restart(fake, clock)
+    assert request(svc2, auth2, cookie, clock) == 401
 
