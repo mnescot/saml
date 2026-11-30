@@ -36,10 +36,14 @@ class Clock:
         return self.now
 
 
-def signed_in(clock):
-    """A completed SSO: account, grant and the browser cookie's marker."""
+def signed_in(clock, idle=3600):
+    """A completed SSO: account, grant and the browser cookie's marker. The
+    policy pins a one-hour idle window (the default is the whole 8-hour
+    ceiling), so these tests exercise the sliding window itself."""
     with patch('time.time', clock):
         svc, _, info = owned_account()
+        policy = svc._saml_config['group_role_policy']
+        svc._saml_config['group_role_policy'] = {**policy, 'session_idle_timeout_seconds': idle}
         canonical = svc._group_role_identities[info['email']]
         cookie = {}
         sessions = types.ModuleType('aiohttp_session')
