@@ -249,6 +249,7 @@ def test_an_idle_session_is_not_restored():
     clock.now += 3601
     svc2, auth2 = stored_service(fake, policy=idle)
     assert request(svc2, auth2, cookie, clock) == 401
+    assert EMAIL not in auth2.user_map          # refused before anything was rebuilt
     clock.now -= 2                               # inside the window, a fresh copy restores
     fresh = sign_in(svc, clock)
     svc3, auth3 = restart(fake, clock, policy=idle)
@@ -280,8 +281,10 @@ def test_changed_groups_end_the_stored_sessions():
     fake, clock = FakeDynamo(), Clock()
     svc, _ = stored_service(fake)
     old = sign_in(svc, clock, groups=('A', 'R'))
+    before = fake.items['SUBJECT#' + EMAIL]['generation']
     svc2, _ = restart(fake, clock)
     sign_in(svc2, clock, role='blue', groups=('B',))       # a later sign-in, fewer groups
+    assert fake.items['SUBJECT#' + EMAIL]['generation'] != before
     svc3, auth3 = restart(fake, clock)
     assert request(svc3, auth3, old, clock) == 401
 
@@ -293,6 +296,8 @@ def test_tampered_grant_claims_are_not_restored():
     _tamper(fake, cookie, groups={'L': [{'S': 'A'}, {'S': 'B'}]}, selected_role={'S': 'admin'})
     svc2, auth2 = restart(fake, clock)
     assert request(svc2, auth2, cookie, clock) == 401
+    assert EMAIL not in auth2.user_map
+    assert fake.items['SUBJECT#' + EMAIL]['groups'] == {'L': [{'S': 'B'}]}    # not rewritten
 
 
 def test_a_revocation_before_the_restart_holds():
@@ -311,8 +316,49 @@ def test_a_revocation_by_a_process_that_never_saw_the_session_holds():
     cookie = sign_in(svc, clock)
     svc2, _ = restart(fake, clock)              # no memory of the session at all
     svc2._revoke_owned_group_account({'email': EMAIL, 'name_id': 'stable-subject', 'groups': []})
+    assert 'SUBJECT#' + EMAIL not in fake.items
+    assert not [k for k in fake.items if k.startswith('NAMEID#')]
     svc3, auth3 = restart(fake, clock)
     assert request(svc3, auth3, cookie, clock) == 401
+
+
+def test_a_revocation_holds_when_the_owner_record_cannot_be_read():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    sign_in(svc, clock)
+    fake.failures[('get_item', 'NAMEID#')] = throttled
+    svc._revoke_owned_group_account({'email': EMAIL, 'name_id': 'stable-subject', 'groups': []})
+    assert 'SUBJECT#' + EMAIL not in fake.items     # the in-memory binding still names it
+
+
+def test_a_sign_in_after_a_revocation_does_not_revive_earlier_sessions():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    old = sign_in(svc, clock)
+    fake.failures[('delete_item', 'GRANT#')] = throttled     # the old grant survives the revoke
+    svc._revoke_owned_group_account({'email': EMAIL, 'name_id': 'stable-subject', 'groups': []})
+    fake.failures.clear()
+    svc2, _ = restart(fake, clock)
+    sign_in(svc2, clock)                            # same claims, after the revocation
+    svc3, auth3 = restart(fake, clock)
+    assert request(svc3, auth3, old, clock) == 401
+
+
+def test_a_restore_never_replaces_another_live_sign_in_here():
+    # Blue/green: green signed the subject in itself; a cookie blue issued
+    # under a changed-claims sign-in must not make green mint a generation
+    # that ends blue's sessions.
+    fake, clock = FakeDynamo(), Clock()
+    green, green_auth = stored_service(fake)
+    green_cookie = sign_in(green, clock, groups=('A', 'R'))
+    blue, _ = stored_service(fake)
+    blue_cookie = sign_in(blue, clock, role='blue', groups=('B',))
+    generation = fake.items['SUBJECT#' + EMAIL]['generation']
+    assert request(green, green_auth, dict(blue_cookie), clock) == 401
+    assert fake.items['SUBJECT#' + EMAIL]['generation'] == generation
+    svc3, auth3 = restart(fake, clock)
+    assert request(svc3, auth3, blue_cookie, clock) == 200
+    assert request(svc3, auth3, green_cookie, clock) == 401
 
 
 def test_a_rename_ends_the_old_usernames_stored_sessions():
@@ -320,9 +366,14 @@ def test_a_rename_ends_the_old_usernames_stored_sessions():
     svc, _ = stored_service(fake)
     old = sign_in(svc, clock)
     svc2, _ = restart(fake, clock)
+    # The old SUBJECT survives (a failed delete); the moved NAMEID still ends it.
+    fake.failures[('delete_item', 'SUBJECT#')] = throttled
     sign_in(svc2, clock, email='renamed@example.org')    # same subject, new username
+    assert 'SUBJECT#' + EMAIL in fake.items
+    fake.failures.clear()
     svc3, auth3 = restart(fake, clock)
     assert request(svc3, auth3, old, clock) == 401
+    assert EMAIL not in auth3.user_map
 
 
 def test_an_in_memory_denial_blocks_a_restore():
@@ -533,3 +584,91 @@ def test_without_a_session_store_nothing_touches_boto3_or_a_store():
         assert request(svc, auth, cookie, clock, path='/logout') == 200
         svc._revoke_owned_group_account({'email': EMAIL, 'name_id': 'stable-subject', 'groups': []})
     assert not hasattr(svc, '_session_store_cache')
+
+
+def test_the_session_status_endpoint_restores_too():
+    # /saml/session bypasses the guard; after a restart the console may call it first.
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    svc2, auth2 = restart(fake, clock)
+
+    async def authorized_userid(_request):
+        identity = cookie.get('AIOHTTP_SECURITY')
+        return identity if identity in auth2.user_map else None
+
+    security = types.ModuleType('aiohttp_security')
+    security.authorized_userid = authorized_userid
+    sessions = types.ModuleType('aiohttp_session')
+    sessions.get_session = AsyncMock(side_effect=lambda _r: _Cookie(cookie))
+    with patch('time.time', clock), \
+            patch.dict(sys.modules, {'aiohttp_security': security, 'aiohttp_session': sessions}):
+        response = asyncio.run(svc2.saml_session_status_handler(SimpleNamespace(headers={})))
+    assert json.loads(response.text)['authenticated'] is True
+
+
+def test_a_rename_elsewhere_ends_the_old_username_here():
+    fake, clock = FakeDynamo(), Clock()
+    blue, _ = stored_service(fake)
+    cookie = sign_in(blue, clock)
+    green, green_auth = restart(fake, clock)
+    assert request(green, green_auth, cookie, clock) == 200
+    fake.failures[('delete_item', 'SUBJECT#')] = throttled    # only the NAMEID moves
+    sign_in(blue, clock, email='renamed@example.org')
+    fake.failures.clear()
+    clock.now += 61
+    assert request(green, green_auth, dict(cookie), clock) == 401
+
+
+def test_a_changed_claims_sign_in_elsewhere_ends_the_session_here():
+    fake, clock = FakeDynamo(), Clock()
+    blue, _ = stored_service(fake)
+    cookie = sign_in(blue, clock)
+    green, green_auth = restart(fake, clock)
+    assert request(green, green_auth, cookie, clock) == 200
+    fake.failures[('delete_item', 'GRANT#')] = throttled     # the grant itself survives
+    sign_in(blue, clock, role='blue', groups=('B',))
+    fake.failures.clear()
+    clock.now += 61
+    assert request(green, green_auth, dict(cookie), clock) == 401
+
+
+# ── each refusal, directly: every check holds on its own ────────────────────
+def _grant(now, **changes):
+    grant = {'subject': EMAIL, 'name_id': 'n', 'groups': ('A', 'R'), 'generation': 'g',
+             'selected_role': 'red', 'expires_at': now + 3600, 'last_activity': now - 10}
+    grant.update(changes)
+    return grant
+
+
+@pytest.mark.parametrize('grant_changes, stored, owner, reason', [
+    ({}, {'name_id': 'n', 'groups': ('A', 'R'), 'generation': 'g'}, EMAIL, None),
+    ({'subject': 'x@example.org'}, None, EMAIL, 'stored for another subject'),
+    ({'expires_at': -1}, None, EMAIL, 'maximum lifetime reached'),
+    ({'expires_at': 'later'}, None, EMAIL, 'maximum lifetime reached'),
+    ({'last_activity': -1}, None, EMAIL, 'idle for'),
+    ({}, None, EMAIL, 'no stored identity'),
+    ({}, {'name_id': 'n', 'groups': ('A', 'R'), 'generation': 'g'}, None, 'another username'),
+    ({}, {'name_id': 'n', 'groups': ('A', 'R'), 'generation': 'g'}, 'b@example.org', 'another username'),
+    ({}, {'name_id': 'n', 'groups': ('A', 'R'), 'generation': 'h'}, EMAIL, 'superseded'),
+    ({'generation': ''}, {'name_id': 'n', 'groups': ('A', 'R'), 'generation': ''}, EMAIL, 'superseded'),
+    ({}, {'name_id': 'm', 'groups': ('A', 'R'), 'generation': 'g'}, EMAIL, 'claims changed'),
+    ({}, {'name_id': 'n', 'groups': ('A',), 'generation': 'g'}, EMAIL, 'claims changed'),
+    ({'selected_role': 'blue'}, {'name_id': 'n', 'groups': ('A', 'R'), 'generation': 'g'}, EMAIL,
+     'role no longer granted'),
+])
+def test_each_restore_refusal(grant_changes, stored, owner, reason):
+    clock = Clock()
+    svc, _ = stored_service(FakeDynamo(), policy={**POLICY, 'session_idle_timeout_seconds': 3600})
+    grant = _grant(clock.now, **grant_changes)
+    if grant['expires_at'] == -1:
+        grant['expires_at'] = clock.now - 1
+    if grant['last_activity'] == -1:
+        grant['last_activity'] = clock.now - 3601
+    if grant['expires_at'] == 'later':
+        grant['expires_at'] = clock.now + 1
+        clock.now += 2
+    with patch('time.time', clock):
+        got = svc._stored_grant_refusal(grant, stored, owner, EMAIL, clock.now)
+    assert (got is None) if reason is None else (got is not None and reason in got), got
+

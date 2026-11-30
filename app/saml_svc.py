@@ -1935,6 +1935,13 @@ class SamlService(BaseService):
                              self._session_tag(marker), exc)
             return
         reason = self._stored_grant_refusal(grant, stored, owner, subject, now)
+        existing = getattr(self, '_group_role_identities', {}).get(subject)
+        if (reason is None and self._current_group_account(existing)
+                and self._identity_generations().get(subject) != grant['generation']):
+            # This process holds another live sign-in for the subject. Applying
+            # these claims would mint a new generation and end every session
+            # stored under the current one, here and on other instances.
+            reason = 'this instance holds a different sign-in for the subject'
         if reason is not None:
             self.log.info('SAML session for %s not restored (session %s): %s',
                           subject, self._session_tag(marker), reason)
