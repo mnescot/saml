@@ -1535,7 +1535,10 @@ class SamlService(BaseService):
             if isinstance(value, bool) or not isinstance(value, int):
                 return default
             return max(low, min(value, high))
-        idle = bounded('session_idle_timeout_seconds', self._GROUP_SESSION_IDLE_TIMEOUT, 300, 14400)
+        # The idle window may run up to the whole ceiling: the operator chose
+        # an 8-hour session with no inactivity sign-out (2026-11-30).
+        idle = bounded('session_idle_timeout_seconds', self._GROUP_SESSION_IDLE_TIMEOUT, 300,
+                       self._GROUP_SESSION_MAX_LIFETIME_LIMIT)
         lifetime = bounded('session_max_lifetime_seconds', self._GROUP_SESSION_MAX_LIFETIME, 3600,
                            self._GROUP_SESSION_MAX_LIFETIME_LIMIT)
         # The ceiling is the administrator's revalidation interval; an idle

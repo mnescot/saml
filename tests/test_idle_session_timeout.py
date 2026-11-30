@@ -250,6 +250,19 @@ def test_policy_can_tune_both_limits_within_bounds():
     assert svc._session_limits() == (svc._GROUP_SESSION_IDLE_TIMEOUT, svc._GROUP_SESSION_MAX_LIFETIME)
 
 
+def test_the_idle_window_may_span_the_whole_eight_hour_ceiling():
+    """With idle set to the ceiling, only the daily limit ends a session: an
+    operator need not touch the console to stay signed in (2026-11-30)."""
+    svc, _, _ = owned_account()
+    policy = dict(svc._saml_config['group_role_policy'])
+    svc._saml_config['group_role_policy'] = {**policy, 'session_idle_timeout_seconds': 28800,
+                                             'session_max_lifetime_seconds': 28800}
+    assert svc._session_limits() == (28800, 28800)
+    svc._saml_config['group_role_policy'] = {**policy, 'session_idle_timeout_seconds': 10 ** 6,
+                                             'session_max_lifetime_seconds': 28800}
+    assert svc._session_limits() == (28800, 28800)
+
+
 def test_the_maximum_lifetime_stays_a_hard_ceiling_over_a_longer_idle_window():
     """An administrator asking for hourly revalidation gets hourly, whatever
     the idle window says."""
