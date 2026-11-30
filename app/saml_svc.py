@@ -1781,10 +1781,6 @@ class SamlService(BaseService):
                 from aiohttp_session import get_session
                 session = await get_session(request)
                 record = await self._session_group_identity(request)
-                if record is None and _RESTORE_OUTCOME.get() == 'unavailable':
-                    # The session store could not be read: the cookie may hold
-                    # a valid stored session, so keep it and ask for a retry.
-                    return self._store_unavailable(request)
                 if record is None:
                     # A cutover/restart deliberately expires process-local
                     # assertion grants. Reauthenticate instead of stranding a
@@ -2171,8 +2167,7 @@ class SamlService(BaseService):
         stands down rather than reconcile it away."""
         identities = getattr(self, '_group_role_identities', {})
         generations = self._identity_generations()
-        if subject in getattr(self, '_group_role_denials', {}):
-            return 'denied here'
+        # A revocation here (which is also what sets a denial) bumps the epoch.
         if self._bookkeeping('_revocation_epochs').get(name_id, 0) != before_epochs.get(name_id, 0):
             return 'revoked here during the restore'
         names = {subject} | {name for name, (bound, _u, _m)

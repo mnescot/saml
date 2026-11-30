@@ -969,6 +969,7 @@ def test_a_ceiling_end_deletes_the_grant_however_recent_its_activity():
         request(svc, auth, first, clock, headers=TYPING)
         assert request(svc, auth, second, clock, headers=TYPING) == 200
     assert first_key not in fake.items and len(fake.grants()) == 1
+    assert set(fake.threads) == {'saml-session-store_0'}       # never on the event loop
 
 
 def test_a_restore_cannot_complete_across_a_revocation_and_new_sign_in_while_it_ran():
@@ -1142,4 +1143,39 @@ def test_a_restore_evicts_only_locally():
     assert request(green, green_auth, dict(first), clock) == 200
     assert request(green, green_auth, dict(second), clock) == 200     # evicts the first here
     assert len(fake.grants()) == 2
+
+
+def test_an_outage_answer_does_not_carry_over_to_the_next_request_on_a_connection():
+    # aiohttp serves a keep-alive connection's requests in one task, so a
+    # context variable set by one request is still set for the next.
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    svc2, auth2 = restart(fake, clock)
+    fake.failures[('get_item', None)] = unreachable
+    cookies = [dict(cookie), {}]                # then a request with no SAML session
+
+    async def authorized_userid(_request):
+        identity = _request.cookie.get('AIOHTTP_SECURITY')
+        return identity if identity in auth2.user_map else None
+
+    async def handler(_request):
+        return web.Response(status=401 if await authorized_userid(_request) is None else 200)
+
+    security = types.ModuleType('aiohttp_security')
+    security.authorized_userid = authorized_userid
+    sessions = types.ModuleType('aiohttp_session')
+    sessions.get_session = AsyncMock(side_effect=lambda r: _Cookie(r.cookie))
+
+    async def one_connection():
+        statuses = []
+        for jar in cookies:
+            req = SimpleNamespace(path='/plugins/infosec_agent/api/status', method='GET',
+                                  headers={'Accept': 'application/json'}, cookie=jar)
+            statuses.append((await svc2.guard_group_session(req, handler)).status)
+        return statuses
+
+    with patch('time.time', clock), \
+            patch.dict(sys.modules, {'aiohttp_security': security, 'aiohttp_session': sessions}):
+        assert asyncio.run(one_connection()) == [503, 401]
 
