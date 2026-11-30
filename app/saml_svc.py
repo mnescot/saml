@@ -2019,7 +2019,8 @@ class SamlService(BaseService):
         generation = self._identity_generations().get(subject)
         if (grant is not None and stored is not None and generation
                 and grant['generation'] == generation and stored['generation'] == generation
-                and grant['subject'] == subject and owner == subject):
+                and grant['subject'] == subject and owner == subject
+                and self._within_current_lifetime(subject, marker, now)):
             # Still backed: take the activity other instances recorded, so a
             # stale local clock cannot end a session that is active elsewhere.
             activity = self._session_activity(subject)
@@ -2034,6 +2035,13 @@ class SamlService(BaseService):
         self.log.info('SAML session ended for %s (session %s): no longer in the session store',
                       subject, self._session_tag(marker))
 
+    def _within_current_lifetime(self, subject, marker, now):
+        """Whether a remembered session's deadline fits the policy in force
+        now (an operator may have shortened the lifetime since it began)."""
+        grant = getattr(self, '_group_role_session_markers', {}).get(subject, {}).get(marker)
+        expires = grant.get('expires_at') if isinstance(grant, Mapping) else None
+        return isinstance(expires, (int, float)) and expires <= now + self._session_limits()[1]
+
     def _stored_grant_refusal(self, grant, stored, owner, subject, now):
         """Why a stored session may not be restored, or None. Every check a
         live session passes in memory, against the policy in force now."""
@@ -2043,9 +2051,11 @@ class SamlService(BaseService):
             return 'stored for another subject'
         if not self._live_group_expiry(grant['expires_at']):
             return 'maximum lifetime reached'
-        if grant['expires_at'] > now + self._GROUP_SESSION_MAX_LIFETIME_LIMIT:
-            return 'deadline beyond the session ceiling'
-        idle_timeout = self._session_limits()[0]
+        # The policy in force now, not the hard limit: an operator who shortens
+        # the lifetime must not see restored sessions keep a longer deadline.
+        idle_timeout, lifetime = self._session_limits()
+        if grant['expires_at'] > now + lifetime:
+            return f'deadline beyond the current session lifetime ({lifetime}s)'
         if grant['last_activity'] > now + 60:
             return 'activity recorded in the future'
         if now - grant['last_activity'] > idle_timeout:
@@ -2141,8 +2151,9 @@ class SamlService(BaseService):
         # so nothing here can change in between. Rebuild the account, binding
         # and canonical identity exactly as a sign-in with these claims would,
         # under the policy in force now, and write nothing.
+        expires_at = min(grant['expires_at'], time.time() + self._session_limits()[1])
         info = {'email': subject, 'name_id': grant['name_id'], 'groups': list(grant['groups']),
-                'authn_expires_at': grant['expires_at']}
+                'authn_expires_at': expires_at}
         if not await self._apply_group_role(info, grant['selected_role'], stored_subject=stored,
                                             durable=False):
             self.log.info('SAML session for %s not restored (session %s): the account could '
@@ -2175,7 +2186,7 @@ class SamlService(BaseService):
             # Evicted here only: a restore deletes nothing in the store.
             markers.pop(next(iter(markers)))
         markers[marker] = MappingProxyType({**canonical, 'selected_role': grant['selected_role'],
-                                            'expires_at': grant['expires_at']})
+                                            'expires_at': expires_at})
         self._session_activity(subject)[marker] = min(grant['last_activity'], now)
         self._bookkeeping('_store_rechecked')[marker] = now
         self._bookkeeping('_store_activity_written')[marker] = now

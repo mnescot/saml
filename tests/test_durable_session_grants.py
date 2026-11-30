@@ -1325,3 +1325,41 @@ def test_the_same_identity_appearing_here_during_a_restore_is_compatible():
     _appears_here_during_reads(fake, green, green_auth)
     assert request(green, green_auth, dict(cookie), clock) == 200
 
+
+
+# ── AWS Security Agent (MEDIUM) on caldera-deployalt#594 ─────────────────────
+SHORT = {**POLICY, 'session_max_lifetime_seconds': 3600}
+
+
+def test_a_shortened_lifetime_refuses_restores_with_a_longer_deadline():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)                      # signed in under the 8 h policy
+    cookie = sign_in(svc, clock)
+    svc2, auth2 = restart(fake, clock, policy=SHORT)   # the operator shortens it to 1 h
+    assert request(svc2, auth2, dict(cookie), clock) == 401
+    assert EMAIL not in auth2.user_map
+
+
+def test_a_restore_under_a_shortened_lifetime_keeps_a_deadline_that_fits():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    stored = float(fake.grants()[SAML.SessionGrantStore.grant_key(
+        cookie['saml_assertion_marker'])]['expires_at']['N'])
+    clock.now += 7.5 * 3600                            # 30 min left, inside the new 1 h
+    _tamper(fake, cookie, last_activity={'N': str(clock.now - 60)})   # in use until now
+    svc2, auth2 = stored_service(fake, policy=SHORT)
+    assert request(svc2, auth2, dict(cookie), clock) == 200
+    restored = svc2._group_role_session_markers[EMAIL][cookie['saml_assertion_marker']]
+    assert restored['expires_at'] == stored and restored['expires_at'] <= clock.now + 3600
+
+
+def test_a_lifetime_shortened_while_running_ends_longer_sessions_at_the_recheck():
+    fake, clock = FakeDynamo(), Clock()
+    svc, auth = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    svc._saml_config['group_role_policy'] = {**SHORT, 'session_store': dict(STORE)}
+    clock.now += 30
+    assert request(svc, auth, dict(cookie), clock) == 200   # rechecked once a minute
+    clock.now += 31
+    assert request(svc, auth, dict(cookie), clock) == 401
