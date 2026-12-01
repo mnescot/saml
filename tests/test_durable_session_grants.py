@@ -11,6 +11,7 @@ import asyncio
 import copy
 import functools
 import json
+import logging
 import sys
 import time
 import threading
@@ -97,6 +98,10 @@ class FakeDynamo:
             return current is None
         if ConditionExpression == 'generation = :g':
             return current is not None and current.get('generation') == ExpressionAttributeValues[':g']
+        if ConditionExpression == 'attribute_not_exists(username)':
+            return current is None or 'username' not in current
+        if ConditionExpression == 'username = :o':
+            return current is not None and current.get('username') == ExpressionAttributeValues[':o']
         assert ConditionExpression is None, ConditionExpression
         return True
 
@@ -122,15 +127,17 @@ class FakeDynamo:
 
     def transact_write_items(self, TransactItems):
         """All or nothing. No TableName at the top level (the API has none);
-        each item names it. Only Put items: a ConditionCheck item needs
-        dynamodb:ConditionCheckItem, which the instance role is not granted."""
+        each item names it. Put and unconditional Delete items: a
+        ConditionCheck item needs dynamodb:ConditionCheckItem, which the
+        instance role is not granted."""
         keys, reasons = [], []
         for entry in TransactItems:
             (kind, spec), = entry.items()
             assert kind != 'ConditionCheck', 'needs dynamodb:ConditionCheckItem, which is not granted'
-            assert kind == 'Put', kind
+            assert kind in ('Put', 'Delete'), kind
+            assert kind == 'Put' or 'ConditionExpression' not in spec
             self.table = spec['TableName']
-            key = spec['Item']['pk']['S']
+            key = (spec['Item'] if kind == 'Put' else spec['Key'])['pk']['S']
             assert key not in keys, 'one transaction cannot write an item twice'
             keys.append(key)
             self._enter('transact_write_items', key)
@@ -146,8 +153,11 @@ class FakeDynamo:
         if any(reason['Code'] != 'None' for reason in reasons):
             raise self.cancelled(reasons)
         for entry in TransactItems:
-            item = entry['Put']['Item']
-            self.items[item['pk']['S']] = copy.deepcopy(item)
+            if 'Put' in entry:
+                item = entry['Put']['Item']
+                self.items[item['pk']['S']] = copy.deepcopy(item)
+            else:
+                self.items.pop(entry['Delete']['Key']['pk']['S'], None)
         self.transactions.append(keys)
         return {}
 
@@ -453,12 +463,13 @@ def test_a_rename_ends_the_old_usernames_stored_sessions():
     fake, clock = FakeDynamo(), Clock()
     svc, _ = stored_service(fake)
     old = sign_in(svc, clock)
+    stale = copy.deepcopy(fake.items['SUBJECT#' + EMAIL])
     svc2, _ = restart(fake, clock)
-    # The old SUBJECT survives (a failed delete); the moved NAMEID still ends it.
-    fake.failures[('delete_item', 'SUBJECT#')] = throttled
     sign_in(svc2, clock, email='renamed@example.org')    # same subject, new username
-    assert 'SUBJECT#' + EMAIL in fake.items
-    fake.failures.clear()
+    assert 'SUBJECT#' + EMAIL not in fake.items          # deleted with the rename
+    # Even a surviving old SUBJECT (one written back by a racing instance)
+    # restores nothing: the moved NAMEID ends it.
+    fake.items['SUBJECT#' + EMAIL] = stale
     svc3, auth3 = restart(fake, clock)
     assert request(svc3, auth3, old, clock) == 401
     assert EMAIL not in auth3.user_map
@@ -997,10 +1008,10 @@ def test_a_restore_cannot_complete_for_a_username_renamed_while_it_ran():
     green, green_auth = restart(fake, clock)
 
     def blue_renames():
-        fake.failures[('delete_item', None)] = throttled   # the old SUBJECT stays
+        stale = copy.deepcopy(fake.items['SUBJECT#' + EMAIL])
         blue, _ = stored_service(fake)
         sign_in(blue, clock, email='renamed@example.org')
-        fake.failures.clear()
+        fake.items['SUBJECT#' + EMAIL] = stale              # the old SUBJECT stays
 
     fake.after_read['NAMEID#'] = blue_renames
     assert request(green, green_auth, dict(cookie), clock) == 401
@@ -1479,8 +1490,11 @@ def test_a_sign_in_records_owner_and_identity_in_one_transaction():
     assert fake.items['SUBJECT#' + EMAIL]['generation'] == {'S': svc._identity_generations()[EMAIL]}
     svc2, _ = restart(fake, clock)                       # an uncontested rename moves both
     renamed = sign_in(svc2, clock, email=RENAMED)
-    assert fake.transactions[-1] == [NAME_KEY, 'SUBJECT#' + RENAMED]
+    # The old username's SUBJECT goes in the same transaction (AWS on deployalt#602).
+    assert fake.transactions[-1] == [NAME_KEY, 'SUBJECT#' + RENAMED, 'SUBJECT#' + EMAIL]
+    assert not fake.count('delete_item', 'SUBJECT#')
     assert fake.items[NAME_KEY]['username'] == {'S': RENAMED}
+    assert 'SUBJECT#' + EMAIL not in fake.items
     svc3, auth3 = restart(fake, clock)
     assert request(svc3, auth3, dict(renamed), clock) == 200
 
@@ -1551,7 +1565,8 @@ def test_a_cancelled_transaction_leaves_the_nameid_and_subject_unchanged(reason,
     store = svc._session_store()
     # Move stable-subject's NAMEID to EMAIL and overwrite EMAIL's SUBJECT.
     write = functools.partial(store.record_identity, EMAIL, 'stable-subject', ('A', 'R'), 'g-new',
-                              clock.now + 3600, generation if expected == 'current' else 'g-stale')
+                              clock.now + 3600, generation if expected == 'current' else 'g-stale',
+                              expected_owner=RENAMED)
     if outcome is False:
         assert write() is False
     else:
@@ -1582,3 +1597,94 @@ def test_the_fake_raises_what_botocore_raises_for_a_cancelled_transaction():
     Endpoint._add_modeled_error_fields(None, wire, parsed, operation, parser)
     parsed.pop('ResponseMetadata', None)
     assert parsed == FakeDynamo.cancelled(reasons).response
+
+
+THIRD = 'third@example.org'
+
+
+@pytest.mark.parametrize('complete', ['apply', _role_select, _acs])
+def test_a_rename_that_lost_a_race_deletes_nothing_the_winner_wrote(complete):
+    # AWS on deployalt#602: a refused rename used to delete the store's
+    # owner's SUBJECT before its transaction failed, so the instance that won
+    # the race lost its sessions. Blue signed in as EMAIL; a restarted blue
+    # signs the same subject in as RENAMED, and green completes a rename to
+    # THIRD right after blue read the NAMEID.
+    fake, clock = FakeDynamo(), Clock()
+    first, _ = stored_service(fake)
+    sign_in(first, clock)
+    blue, blue_auth = restart(fake, clock)
+    green = {}
+
+    def green_renames():
+        svc, _ = stored_service(fake)
+        green['cookie'] = sign_in(svc, clock, email=THIRD)
+        green['items'] = copy.deepcopy(fake.items)
+
+    fake.after_read['NAMEID#'] = green_renames
+    identity = dict(IDENTITY, email=RENAMED)
+    if complete == 'apply':
+        with patch('time.time', clock):
+            assert asyncio.run(blue._apply_group_role(identity, 'red')) is SAML._SUPERSEDED
+    else:
+        IDENTITY_BEFORE = dict(IDENTITY)
+        IDENTITY.update(identity)
+        try:
+            assert complete(blue, clock) == 403
+        finally:
+            IDENTITY.clear()
+            IDENTITY.update(IDENTITY_BEFORE)
+    blue._store_drain()
+    assert green['cookie']
+    assert fake.items == green['items']                  # nothing deleted or written
+    assert fake.items[NAME_KEY]['username'] == {'S': THIRD}
+    if complete != 'apply':
+        assert RENAMED not in blue_auth.user_map         # the handler refused it here
+    fresh, fresh_auth = restart(fake, clock)
+    assert request(fresh, fresh_auth, dict(green['cookie']), clock) == 200
+
+
+def test_a_nameid_record_without_a_username_does_not_block_sign_in():
+    # get_name_owner reads it as no owner; the transaction's condition must
+    # agree, or the NameID could never sign in again.
+    fake, clock = FakeDynamo(), Clock()
+    fake.items[NAME_KEY] = {'pk': {'S': NAME_KEY}, 'ttl': {'N': '1'}}
+    svc, auth = stored_service(fake)
+    cookie = sign_in(svc, clock)
+    assert fake.items[NAME_KEY]['username'] == {'S': EMAIL}
+    fresh, fresh_auth = restart(fake, clock)
+    assert request(fresh, fresh_auth, dict(cookie), clock) == 200
+
+
+@pytest.mark.parametrize('cancel', [None, 'ThrottlingError'])
+def test_a_refused_identity_write_logs_the_idp_username_escaped(caplog, cancel):
+    # AWS on deployalt#602: the username is the IdP's email claim; a CR/LF in
+    # it must not forge a log line.
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    svc.log = logging.getLogger('saml-under-test')
+    forged = 'a@example.org\nSAML auth succeeded for admin@example.org'
+    svc._group_role_identities = {forged: {'subject': forged, 'name_id': 'n', 'groups': ('A',)}}
+    svc._identity_generations()[forged] = 'g'
+    fake.items['SUBJECT#' + forged] = {'pk': {'S': 'SUBJECT#' + forged}, 'generation': {'S': 'other'}}
+    if cancel:
+        fake.cancel['SUBJECT#'] = cancel
+    with caplog.at_level(logging.ERROR), patch('time.time', clock):
+        outcome = asyncio.run(svc._persist_subject(forged, {'generation': 'stale'}, None))
+    assert outcome is (False if cancel else SAML._SUPERSEDED)
+    messages = [r.getMessage() for r in caplog.records if 'SAML identity' in r.getMessage()]
+    assert messages and all('\n' not in m and repr(forged) in m for m in messages)
+
+
+@pytest.mark.parametrize('change', [{'groups': ('R',)}, {'email': RENAMED}])
+def test_a_completed_sign_in_still_deletes_the_grants_it_replaced(change):
+    # The deletes a sign-in defers until its transaction commits (AWS on
+    # deployalt#602) still run when it does: changed claims end the old
+    # identity's stored sessions, and an in-process rename the old username's.
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    sign_in(svc, clock)
+    replaced = [k for k in fake.items if k.startswith('GRANT#')]
+    assert replaced
+    sign_in(svc, clock, **change)
+    assert not [k for k in replaced if k in fake.items]
+    assert [k for k in fake.items if k.startswith('GRANT#')]      # the new session's
