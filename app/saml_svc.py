@@ -731,9 +731,12 @@ class SessionGrantStore:
                 **condition}},
         ])
 
-    # Cancellation reasons that mean an item changed since the caller read it:
-    # a failed condition, or another transaction writing the item right now.
-    _LOST_RACE = frozenset({'ConditionalCheckFailed', 'TransactionConflict'})
+    # The one cancellation reason that proves another instance's record stands:
+    # a failed condition (the SUBJECT changed since the caller read it).
+    # TransactionConflict is contention, not a newer record: nothing was
+    # written, so it is a store failure, and a refused sign-in still revokes
+    # durably (AWS review on deployalt#602).
+    _LOST_RACE = frozenset({'ConditionalCheckFailed'})
 
     def _transact(self, actions):
         """One TransactWriteItems call: True when it committed; False when it

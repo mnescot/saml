@@ -1514,14 +1514,17 @@ def test_a_stale_sign_in_refused_at_the_handler_revokes_nothing_in_the_store(com
     _assert_rename_stands(fake, clock, green)
 
 
+@pytest.mark.parametrize('reason', ['ThrottlingError', 'TransactionConflict'])
 @pytest.mark.parametrize('complete', [_role_select, _acs])
-def test_a_sign_in_refused_by_a_store_failure_still_revokes_in_the_store(complete):
-    # A throttled transaction is cancelled too, but it is a failure, not a
-    # lost race: the refusal revokes the subject's stored identity as before.
+def test_a_sign_in_refused_by_a_store_failure_still_revokes_in_the_store(complete, reason):
+    # A throttled or conflicting transaction is cancelled too, but it is a
+    # failure, not a lost race (nothing newer was written): the refusal
+    # revokes the subject's stored identity as before, so a downgraded
+    # account's old grants cannot be restored (AWS review on deployalt#602).
     fake, clock = FakeDynamo(), Clock()
     svc, _ = stored_service(fake)
     old = sign_in(svc, clock)
-    fake.cancel['SUBJECT#'] = 'ThrottlingError'
+    fake.cancel['SUBJECT#'] = reason
     assert complete(svc, clock) == 403
     svc._store_drain()
     fake.cancel.clear()
@@ -1532,7 +1535,7 @@ def test_a_sign_in_refused_by_a_store_failure_still_revokes_in_the_store(complet
 
 @pytest.mark.parametrize('reason, expected, outcome', [
     ('ConditionalCheckFailed', 'stale', False),           # the SUBJECT changed since read
-    ('TransactionConflict', 'current', False),            # another transaction writing it
+    ('TransactionConflict', 'current', SAML.SessionStoreError),   # contention, not a newer record
     ('ThrottlingError', 'current', SAML.SessionStoreError),
     ('ValidationError', 'current', SAML.SessionStoreError),
 ])
