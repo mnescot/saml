@@ -580,6 +580,22 @@ _RED_BUTTON_HTML = (
 _RESTORE_OUTCOME = contextvars.ContextVar('saml_restore_outcome', default=None)
 
 
+class _Superseded:
+    """A refused sign-in whose store write lost a race: another instance's
+    sign-in, rename or revocation changed the identity after this sign-in
+    read it. Falsy like any refusal; the caller's revocation then stays in
+    memory, so the refusal cannot undo what the other instance recorded."""
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return '<superseded sign-in>'
+
+
+_SUPERSEDED = _Superseded()
+
+
 class SessionStoreError(Exception):
     """A durable session-store call failed. Carries the error code or the
     exception type only: a message can carry an ARN or an endpoint."""
@@ -599,7 +615,9 @@ class SessionGrantStore:
 
     A grant is only as good as its SUBJECT and NAMEID: a later sign-in with
     changed claims writes a new generation, a sign-in under a new username
-    moves the NAMEID, and a revocation deletes the SUBJECT the NAMEID names,
+    moves the NAMEID (in one transaction with its SUBJECT, so a sign-in that
+    loses a race moves neither), and a revocation deletes the SUBJECT the
+    NAMEID names,
     so grants recorded before any of these can never be restored, even by a
     process that never saw them in memory.
     """
@@ -675,10 +693,6 @@ class SessionGrantStore:
         item = self._get(self._name_key(name_id))
         return self._text(item, 'username') if item is not None else None
 
-    def put_name_owner(self, name_id, username, ttl):
-        self._call('put_item', Item={'pk': {'S': self._name_key(name_id)},
-                                     'username': {'S': username}, 'ttl': {'N': str(int(ttl))}})
-
     def delete_name_owner(self, name_id):
         self._call('delete_item', Key={'pk': {'S': self._name_key(name_id)}})
 
@@ -691,20 +705,57 @@ class SessionGrantStore:
                   'generation': self._text(item, 'generation')}
         return record if all(v is not None for v in record.values()) else None
 
-    def put_subject(self, username, name_id, groups, generation, ttl, expected_generation):
-        """Record the identity only if the SUBJECT is still what the caller read
-        (``expected_generation``; None: absent). Another instance's sign-in or
-        revocation in between raises ConditionalCheckFailedException rather
-        than being overwritten."""
+    def record_identity(self, username, name_id, groups, generation, ttl, expected_generation):
+        """A sign-in's record: the NAMEID moves to ``username`` and its SUBJECT
+        is written, in one transaction, and only if the SUBJECT is still what
+        the caller read (``expected_generation``; None: absent).
+
+        False, with nothing written, when another instance's sign-in, rename
+        or revocation changed it in between: a refused sign-in never moves
+        the owner away from a username another instance just recorded.
+
+        Both item actions are Puts with conditions, never a ConditionCheck: a
+        transaction is authorised per item action, and the instance role
+        grants PutItem but not ConditionCheckItem."""
         condition = ({'ConditionExpression': 'attribute_not_exists(pk)'}
                      if expected_generation is None else
                      {'ConditionExpression': 'generation = :g',
                       'ExpressionAttributeValues': {':g': {'S': expected_generation}}})
-        self._call('put_item', Item={
-            'pk': {'S': self._subject_key(username)}, 'name_id': {'S': name_id},
-            'groups': {'L': [{'S': g} for g in groups]}, 'generation': {'S': generation},
-            'updated_at': {'N': str(int(time.time()))}, 'ttl': {'N': str(int(ttl))}},
-            **condition)
+        return self._transact([
+            {'Put': {'Item': {'pk': {'S': self._name_key(name_id)}, 'username': {'S': username},
+                              'ttl': {'N': str(int(ttl))}}}},
+            {'Put': {'Item': {
+                'pk': {'S': self._subject_key(username)}, 'name_id': {'S': name_id},
+                'groups': {'L': [{'S': g} for g in groups]}, 'generation': {'S': generation},
+                'updated_at': {'N': str(int(time.time()))}, 'ttl': {'N': str(int(ttl))}},
+                **condition}},
+        ])
+
+    # Cancellation reasons that mean an item changed since the caller read it:
+    # a failed condition, or another transaction writing the item right now.
+    _LOST_RACE = frozenset({'ConditionalCheckFailed', 'TransactionConflict'})
+
+    def _transact(self, actions):
+        """One TransactWriteItems call: True when it committed; False when it
+        was cancelled only because an item changed since the caller read it.
+        Any other failure, including a throttled or invalid item, raises
+        SessionStoreError. Either way a cancelled transaction wrote nothing."""
+        items = [{kind: {'TableName': self.table, **spec} for kind, spec in action.items()}
+                 for action in actions]
+        try:
+            self._dynamodb().transact_write_items(TransactItems=items)
+        except SessionStoreError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - every failure is a store failure
+            response = getattr(exc, 'response', None) or {}
+            code = response.get('Error', {}).get('Code')
+            if code == 'TransactionCanceledException':
+                reasons = {reason.get('Code') if isinstance(reason, dict) else None
+                           for reason in response.get('CancellationReasons') or ()}
+                if reasons - {'None'} and reasons <= self._LOST_RACE | {'None'}:
+                    return False
+            raise SessionStoreError(str(code or type(exc).__name__)) from None
+        return True
 
     def delete_subject(self, username):
         self._call('delete_item', Key={'pk': {'S': self._subject_key(username)}})
@@ -1370,8 +1421,9 @@ class SamlService(BaseService):
                         # Reconcile the account's membership ceiling now. An
                         # abandoned picker must not retain revoked permissions;
                         # the completed browser login gets its own selected role.
-                        if not await self._apply_group_role(user_info, roles[0]):
-                            self._revoke_owned_group_account(user_info)
+                        applied = await self._apply_group_role(user_info, roles[0])
+                        if not applied:
+                            self._refuse_group_sign_in(user_info, applied)
                             return web.Response(status=403, text='Sign-in could not complete. Contact your administrator.')
 
                     # Store pending auth and redirect to role selection page
@@ -1561,10 +1613,20 @@ class SamlService(BaseService):
         selected = post.get('role', '').lower()
         if selected not in roles:
             return self._no_access()
-        if not await self._apply_group_role(info, selected):
-            self._revoke_owned_group_account(info)
+        applied = await self._apply_group_role(info, selected)
+        if not applied:
+            self._refuse_group_sign_in(info, applied)
             return web.Response(status=403, text='Sign-in could not complete. Contact your Caldera administrator.')
         return await self._authenticate_user(request, selected, info)
+
+    def _refuse_group_sign_in(self, info, outcome):
+        """A sign-in _apply_group_role refused: revoke the subject's accounts.
+        In the store too, unless the refusal was a lost race (_SUPERSEDED):
+        then the store holds what another instance completed after this
+        sign-in read it, possibly a rename to another username, and deleting
+        the SUBJECT and NAMEID that now name it would end that instance's
+        sessions on the strength of a sign-in that changed nothing."""
+        self._revoke_owned_group_account(info, durable=outcome is not _SUPERSEDED)
 
     def _revoke_owned_group_account(self, info, *, except_username=None, durable=True):
         subject = info.get('name_id')
@@ -1607,7 +1669,12 @@ class SamlService(BaseService):
         """The store's side of a revocation, which this process may never have
         seen in memory (a restart): delete the SUBJECT of the username the
         NAMEID names, unless it is the one being kept, and the NAMEID itself on
-        a full revocation."""
+        a full revocation.
+
+        These deletes stay separate writes, unlike a sign-in's: each one alone
+        only narrows what is restorable (a SUBJECT deleted without its NAMEID
+        restores nothing), so a partial revocation still holds, where one
+        transaction would turn a failed NAMEID delete into no revocation."""
         store = self._session_store()
         if store is None:
             return
@@ -1950,7 +2017,11 @@ class SamlService(BaseService):
     async def _persist_subject(self, username, expected):
         """Record the canonical identity; False (sign-in fails) when a store is
         configured and the write fails. Otherwise a later restart could restore
-        sessions under the identity this sign-in replaced."""
+        sessions under the identity this sign-in replaced.
+
+        _SUPERSEDED (falsy; sign-in fails) when the store changed since this
+        sign-in read it: the NAMEID and SUBJECT move together or not at all,
+        so the other instance's record stands untouched."""
         store = self._session_store()
         if store is None:
             return True
@@ -1959,18 +2030,21 @@ class SamlService(BaseService):
         if not isinstance(identity, Mapping) or not generation:
             return False
         ttl = time.time() + self._GROUP_SESSION_MAX_LIFETIME_LIMIT + self._STORE_SUBJECT_SLACK
+        expected_generation = (expected.get('generation') if isinstance(expected, Mapping)
+                               else None)
         try:
-            # The owner first: a rename's old username stops being restorable
-            # before the new identity is recorded.
-            await self._store_run(store.put_name_owner, identity['name_id'], username, ttl)
-            expected_generation = (expected.get('generation') if isinstance(expected, Mapping)
-                                   else None)
-            await self._store_run(store.put_subject, username, identity['name_id'],
-                                  identity['groups'], generation, ttl, expected_generation)
+            recorded = await self._store_run(
+                store.record_identity, username, identity['name_id'], identity['groups'],
+                generation, ttl, expected_generation)
         except SessionStoreError as exc:
             self.log.error('SAML identity for %s not recorded in the session store (%s); '
                            'sign-in refused', username, exc)
             return False
+        if not recorded:
+            self.log.error('SAML identity for %s changed in the session store after this sign-in '
+                           'read it (a sign-in, rename or revocation elsewhere); sign-in refused',
+                           username)
+            return _SUPERSEDED
         return True
 
     async def _restore_or_recheck(self, request):

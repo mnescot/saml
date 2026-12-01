@@ -9,6 +9,7 @@ no AWS.
 """
 import asyncio
 import copy
+import functools
 import json
 import sys
 import time
@@ -27,6 +28,7 @@ from test_role_picker import SAML
 STORE = {'table': 'caldera-saml-sessions', 'region': 'us-west-2'}
 EMAIL = 'a@example.org'
 TYPING = {'X-Caldera-Input-Idle-Seconds': '0', 'Accept': 'application/json'}
+WRITES = ('put_item', 'update_item', 'delete_item', 'transact_write_items')
 
 
 class Clock:
@@ -58,6 +60,11 @@ class FakeDynamo:
         self.after_read = {}
         # (operation, pk prefix or None) -> exception factory
         self.failures = {}
+        # pk prefix -> the reason a transaction writing that item is cancelled
+        # (TransactionConflict, ThrottlingError, ...)
+        self.cancel = {}
+        # the item keys of each committed transaction
+        self.transactions = []
 
     def _enter(self, operation, key):
         assert self.table == STORE['table']
@@ -66,7 +73,8 @@ class FakeDynamo:
         for (op, prefix), make in self.failures.items():
             if op == operation and (prefix is None or key.startswith(prefix)):
                 raise make({'get_item': 'GetItem', 'put_item': 'PutItem', 'update_item': 'UpdateItem',
-                            'delete_item': 'DeleteItem'}[operation])
+                            'delete_item': 'DeleteItem',
+                            'transact_write_items': 'TransactWriteItems'}[operation])
 
     def get_item(self, TableName, Key, ConsistentRead=False):
         self.table = TableName
@@ -83,19 +91,64 @@ class FakeDynamo:
         return ClientError({'Error': {'Code': 'ConditionalCheckFailedException',
                                       'Message': 'The conditional request failed'}}, operation)
 
+    @staticmethod
+    def _put_holds(current, ConditionExpression=None, ExpressionAttributeValues=None):
+        if ConditionExpression == 'attribute_not_exists(pk)':
+            return current is None
+        if ConditionExpression == 'generation = :g':
+            return current is not None and current.get('generation') == ExpressionAttributeValues[':g']
+        assert ConditionExpression is None, ConditionExpression
+        return True
+
     def put_item(self, TableName, Item, ConditionExpression=None, ExpressionAttributeValues=None):
         self.table = TableName
         self._enter('put_item', Item['pk']['S'])
-        current = self.items.get(Item['pk']['S'])
-        if ConditionExpression == 'attribute_not_exists(pk)':
-            if current is not None:
-                raise self._failed('PutItem')
-        elif ConditionExpression == 'generation = :g':
-            if current is None or current.get('generation') != ExpressionAttributeValues[':g']:
-                raise self._failed('PutItem')
-        else:
-            assert ConditionExpression is None, ConditionExpression
+        if not self._put_holds(self.items.get(Item['pk']['S']), ConditionExpression,
+                               ExpressionAttributeValues):
+            raise self._failed('PutItem')
         self.items[Item['pk']['S']] = copy.deepcopy(Item)
+        return {}
+
+    @staticmethod
+    def cancelled(reasons):
+        """The ClientError botocore raises for a cancelled transaction: the
+        modeled CancellationReasons, one per item in request order, beside
+        Error (checked against botocore's own parser)."""
+        message = ('Transaction cancelled, please refer cancellation reasons for specific '
+                   'reasons [' + ', '.join(reason['Code'] for reason in reasons) + ']')
+        return ClientError({'Error': {'Code': 'TransactionCanceledException', 'Message': message},
+                            'Message': message, 'CancellationReasons': reasons},
+                           'TransactWriteItems')
+
+    def transact_write_items(self, TransactItems):
+        """All or nothing. No TableName at the top level (the API has none);
+        each item names it. Only Put items: a ConditionCheck item needs
+        dynamodb:ConditionCheckItem, which the instance role is not granted."""
+        keys, reasons = [], []
+        for entry in TransactItems:
+            (kind, spec), = entry.items()
+            assert kind != 'ConditionCheck', 'needs dynamodb:ConditionCheckItem, which is not granted'
+            assert kind == 'Put', kind
+            self.table = spec['TableName']
+            key = spec['Item']['pk']['S']
+            assert key not in keys, 'one transaction cannot write an item twice'
+            keys.append(key)
+            self._enter('transact_write_items', key)
+            injected = [code for prefix, code in self.cancel.items() if key.startswith(prefix)]
+            if injected:
+                reasons.append({'Code': injected[0], 'Message': injected[0]})
+            elif not self._put_holds(self.items.get(key), spec.get('ConditionExpression'),
+                                     spec.get('ExpressionAttributeValues')):
+                reasons.append({'Code': 'ConditionalCheckFailed',
+                                'Message': 'The conditional request failed'})
+            else:
+                reasons.append({'Code': 'None'})
+        if any(reason['Code'] != 'None' for reason in reasons):
+            raise self.cancelled(reasons)
+        for entry in TransactItems:
+            item = entry['Put']['Item']
+            self.items[item['pk']['S']] = copy.deepcopy(item)
+        self.transactions.append(keys)
         return {}
 
     def update_item(self, TableName, Key, UpdateExpression, ConditionExpression,
@@ -385,10 +438,10 @@ def test_a_restore_continues_the_stored_generation_over_a_stale_local_one():
     blue, _ = stored_service(fake)
     blue_cookie = sign_in(blue, clock, role='blue', groups=('B',))
     subject = copy.deepcopy(fake.items['SUBJECT#' + EMAIL])
-    writes = sum(fake.count(op) for op in ('put_item', 'update_item', 'delete_item'))
+    writes = sum(fake.count(op) for op in WRITES)
     assert request(green, green_auth, dict(blue_cookie), clock) == 200
     assert fake.items['SUBJECT#' + EMAIL] == subject
-    assert sum(fake.count(op) for op in ('put_item', 'update_item', 'delete_item')) == writes
+    assert sum(fake.count(op) for op in WRITES) == writes
     assert green._identity_generations()[EMAIL] == subject['generation']['S']
     assert request(green, green_auth, dict(green_cookie), clock) == 401
     svc3, auth3 = restart(fake, clock)
@@ -478,7 +531,7 @@ def test_signing_in_again_in_the_same_browser_replaces_its_stored_session():
 @pytest.mark.parametrize('prefix', ['NAMEID#', 'SUBJECT#'])
 def test_sign_in_fails_closed_when_the_identity_cannot_be_recorded(prefix):
     fake, clock = FakeDynamo(), Clock()
-    fake.failures[('put_item', prefix)] = throttled
+    fake.failures[('transact_write_items', prefix)] = throttled
     svc, _ = stored_service(fake)
     info = {'email': EMAIL, 'name_id': 'stable-subject', 'groups': ['A']}
     with patch('time.time', clock):
@@ -732,9 +785,10 @@ def test_a_restore_writes_nothing():
     cookie = sign_in(svc, clock)
     svc2, auth2 = restart(fake, clock)
     fake.failures[('put_item', None)] = throttled
-    puts = fake.count('put_item')
+    fake.failures[('transact_write_items', None)] = throttled
+    puts = fake.count('put_item') + fake.count('transact_write_items')
     assert request(svc2, auth2, cookie, clock) == 200
-    assert fake.count('put_item') == puts
+    assert fake.count('put_item') + fake.count('transact_write_items') == puts
 
 
 # ── Codex on #15 ─────────────────────────────────────────────────────────────
@@ -1363,3 +1417,165 @@ def test_a_lifetime_shortened_while_running_ends_longer_sessions_at_the_recheck(
     assert request(svc, auth, dict(cookie), clock) == 200   # rechecked once a minute
     clock.now += 31
     assert request(svc, auth, dict(cookie), clock) == 401
+
+
+# ── Codex P2 on #15: a sign-in's NAMEID and SUBJECT change together ─────────
+RENAMED = 'renamed@example.org'
+IDENTITY = {'email': EMAIL, 'name_id': 'stable-subject', 'groups': ['A', 'R']}
+NAME_KEY = SAML.SessionGrantStore._name_key('stable-subject')
+
+
+def _rename_elsewhere_after_read(fake, clock):
+    """Green completes a rename (same subject, new username) right after the
+    sign-in under test read its SUBJECT. Holds green's cookie once it ran."""
+    green = {}
+
+    def green_renames():
+        svc, _ = stored_service(fake)
+        green['cookie'] = sign_in(svc, clock, email=RENAMED)
+
+    fake.after_read['SUBJECT#' + EMAIL] = green_renames
+    return green
+
+
+def _role_select(svc, clock):
+    """The browser submits the role picker; the sign-in completes there."""
+    with patch('time.time', clock):
+        token = svc._store_pending_auth(dict(IDENTITY))
+        post = SimpleNamespace(method='POST', post=AsyncMock(return_value={'token': token, 'role': 'red'}))
+        return asyncio.run(svc.saml_role_select_handler(post)).status
+
+
+def _acs(svc, clock):
+    """A verified assertion arrives; the sign-in is reconciled before any picker."""
+    response = SimpleNamespace(
+        get_identity=lambda: {'email': [EMAIL], 'groups': list(IDENTITY['groups'])},
+        get_subject=lambda: SimpleNamespace(text=IDENTITY['name_id']))
+    svc._get_saml2_client = lambda: SimpleNamespace(parse_authn_request_response=lambda *a: response)
+    svc._claim_assertion = lambda assertion: True
+    request = SimpleNamespace(method='POST', path='/saml/acs',
+                              post=AsyncMock(return_value={'SAMLResponse': 'verified'}))
+    with patch('time.time', clock):
+        try:
+            return asyncio.run(svc.saml_acs_handler(request)).status
+        except web.HTTPException as exc:
+            return exc.status
+
+
+def _assert_rename_stands(fake, clock, green):
+    assert fake.items[NAME_KEY]['username'] == {'S': RENAMED}
+    assert 'SUBJECT#' + RENAMED in fake.items and 'SUBJECT#' + EMAIL not in fake.items
+    fresh, fresh_auth = restart(fake, clock)
+    assert request(fresh, fresh_auth, dict(green['cookie']), clock) == 200
+
+
+def test_a_sign_in_records_owner_and_identity_in_one_transaction():
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    sign_in(svc, clock)
+    assert fake.transactions == [[NAME_KEY, 'SUBJECT#' + EMAIL]]
+    assert not fake.count('put_item', 'NAMEID#') and not fake.count('put_item', 'SUBJECT#')
+    assert fake.items[NAME_KEY]['username'] == {'S': EMAIL}
+    assert fake.items['SUBJECT#' + EMAIL]['generation'] == {'S': svc._identity_generations()[EMAIL]}
+    svc2, _ = restart(fake, clock)                       # an uncontested rename moves both
+    renamed = sign_in(svc2, clock, email=RENAMED)
+    assert fake.transactions[-1] == [NAME_KEY, 'SUBJECT#' + RENAMED]
+    assert fake.items[NAME_KEY]['username'] == {'S': RENAMED}
+    svc3, auth3 = restart(fake, clock)
+    assert request(svc3, auth3, dict(renamed), clock) == 200
+
+
+def test_a_stale_sign_in_cannot_undo_a_rename_completed_while_it_ran():
+    # Blue read the old username's SUBJECT; green then completed a rename.
+    # Blue's conditional SUBJECT write fails, and its NAMEID write must not
+    # land without it: the new username's sessions keep restoring.
+    fake, clock = FakeDynamo(), Clock()
+    blue, _ = stored_service(fake)
+    sign_in(blue, clock)
+    green = _rename_elsewhere_after_read(fake, clock)
+    with patch('time.time', clock):
+        assert not asyncio.run(blue._apply_group_role(dict(IDENTITY), 'red'))
+    blue._store_drain()
+    assert green['cookie']
+    _assert_rename_stands(fake, clock, green)
+
+
+@pytest.mark.parametrize('complete', [_role_select, _acs])
+def test_a_stale_sign_in_refused_at_the_handler_revokes_nothing_in_the_store(complete):
+    # The handlers revoke a refused sign-in's subject; a refusal that lost a
+    # race must not delete the SUBJECT and NAMEID the rename just recorded.
+    fake, clock = FakeDynamo(), Clock()
+    blue, blue_auth = stored_service(fake)
+    sign_in(blue, clock)
+    green = _rename_elsewhere_after_read(fake, clock)
+    assert complete(blue, clock) == 403
+    blue._store_drain()
+    assert EMAIL not in blue_auth.user_map               # refused here
+    _assert_rename_stands(fake, clock, green)
+
+
+@pytest.mark.parametrize('complete', [_role_select, _acs])
+def test_a_sign_in_refused_by_a_store_failure_still_revokes_in_the_store(complete):
+    # A throttled transaction is cancelled too, but it is a failure, not a
+    # lost race: the refusal revokes the subject's stored identity as before.
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    old = sign_in(svc, clock)
+    fake.cancel['SUBJECT#'] = 'ThrottlingError'
+    assert complete(svc, clock) == 403
+    svc._store_drain()
+    fake.cancel.clear()
+    assert 'SUBJECT#' + EMAIL not in fake.items and NAME_KEY not in fake.items
+    fresh, fresh_auth = restart(fake, clock)
+    assert request(fresh, fresh_auth, dict(old), clock) == 401
+
+
+@pytest.mark.parametrize('reason, expected, outcome', [
+    ('ConditionalCheckFailed', 'stale', False),           # the SUBJECT changed since read
+    ('TransactionConflict', 'current', False),            # another transaction writing it
+    ('ThrottlingError', 'current', SAML.SessionStoreError),
+    ('ValidationError', 'current', SAML.SessionStoreError),
+])
+def test_a_cancelled_transaction_leaves_the_nameid_and_subject_unchanged(reason, expected, outcome):
+    fake, clock = FakeDynamo(), Clock()
+    svc, _ = stored_service(fake)
+    sign_in(svc, clock, email=RENAMED)                   # NAMEID -> renamed, its SUBJECT
+    sign_in(svc, clock, name_id='other-subject')         # SUBJECT#EMAIL, another subject's
+    before = copy.deepcopy(fake.items)
+    generation = fake.items['SUBJECT#' + EMAIL]['generation']['S']
+    if reason != 'ConditionalCheckFailed':
+        fake.cancel['NAMEID#'] = reason
+    store = svc._session_store()
+    # Move stable-subject's NAMEID to EMAIL and overwrite EMAIL's SUBJECT.
+    write = functools.partial(store.record_identity, EMAIL, 'stable-subject', ('A', 'R'), 'g-new',
+                              clock.now + 3600, generation if expected == 'current' else 'g-stale')
+    if outcome is False:
+        assert write() is False
+    else:
+        with pytest.raises(outcome) as raised:
+            write()
+        assert str(raised.value) == 'TransactionCanceledException'
+    assert fake.items == before
+    assert fake.items[NAME_KEY]['username'] == {'S': RENAMED}
+
+
+def test_the_fake_raises_what_botocore_raises_for_a_cancelled_transaction():
+    # The shape record_identity reads, as botocore's JSON parser and modeled
+    # error fields produce it from DynamoDB's wire response.
+    import botocore.session
+    from botocore.endpoint import Endpoint
+    from botocore.parsers import create_parser
+    reasons = [{'Code': 'None'}, {'Code': 'ConditionalCheckFailed',
+                                  'Message': 'The conditional request failed'}]
+    client = botocore.session.get_session().create_client(
+        'dynamodb', region_name='us-west-2', aws_access_key_id='x', aws_secret_access_key='y')
+    operation = client.meta.service_model.operation_model('TransactWriteItems')
+    wire = {'status_code': 400, 'headers': {}, 'body': json.dumps({
+        '__type': 'com.amazonaws.dynamodb.v20120810#TransactionCanceledException',
+        'Message': FakeDynamo.cancelled(reasons).response['Message'],
+        'CancellationReasons': reasons}).encode()}
+    parser = create_parser('json')
+    parsed = parser.parse(wire, operation.output_shape)
+    Endpoint._add_modeled_error_fields(None, wire, parsed, operation, parser)
+    parsed.pop('ResponseMetadata', None)
+    assert parsed == FakeDynamo.cancelled(reasons).response
