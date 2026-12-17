@@ -305,3 +305,45 @@ def test_the_session_store_and_the_parameter_share_the_instance_role_client(monk
     monkeypatch.setenv(PARAM_ENV, '/caldera/saml/email-from-name-id')
     svc._email_from_name_id_param('/caldera/saml/email-from-name-id')
     assert built == ['dynamodb', 'ssm']
+
+
+# ── the delegated-identity hop (2026-12-17) ──────────────────────────────────
+
+def _sign_in_and_choose(svc, auth, identity, name_id, role='red'):
+    """ACS, then the role picker's POST, through the real _authenticate_user."""
+    import sys
+    import types
+    from unittest.mock import patch
+    from aiohttp import web
+    picker = _acs(svc, identity, name_id=name_id)
+    token = picker.location.split('token=', 1)[1]
+
+    async def core_login(request, username):
+        raise web.HTTPFound('/')
+    auth.handle_successful_login = core_login
+
+    async def post():
+        return {'token': token, 'role': role}
+    sessions = types.ModuleType('aiohttp_session')
+    sessions.get_session = AsyncMock(return_value={})
+    with patch.dict(sys.modules, {'aiohttp_session': sessions}):
+        try:
+            return asyncio.run(svc.saml_role_select_handler(
+                SimpleNamespace(method='POST', post=post, path='/saml/role-select')))
+        except web.HTTPFound as landing:
+            return landing
+
+
+def test_an_account_admitted_by_its_name_id_skips_the_identity_hop():
+    # A sign-in worker following Cognito and Entra again cannot finish, and
+    # must not: the account lands straight in Caldera instead.
+    svc, auth = _svc([SVC_ID])
+    landing = _sign_in_and_choose(svc, auth, {'groups': ['R']}, SVC_ID)
+    assert landing.location == '/'
+
+
+def test_an_account_with_an_email_claim_still_takes_the_identity_hop():
+    svc, auth = _svc([SVC_ID])
+    landing = _sign_in_and_choose(svc, auth, {'email': ['a@example.org'], 'groups': ['R']},
+                                  'a@example.org')
+    assert landing.location.startswith(svc.AGENTCORE_IDENTITY_CHAIN + '?soft=1&next=')
