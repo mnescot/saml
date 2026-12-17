@@ -596,6 +596,33 @@ class _Superseded:
 _SUPERSEDED = _Superseded()
 
 
+def _instance_role_client(service, region, config):
+    """A boto3 client on the EC2 instance role, whatever AWS_PROFILE says.
+
+    The deployment can set ``AWS_PROFILE`` process-wide to a cross-account
+    inference role (Bedrock). The default chain would then send this plugin's
+    calls, to its own account's session table and SSM parameter, to the wrong
+    account. The instance role is the profile's own source credential, so read
+    it from instance metadata directly. Off EC2 (development, tests) there is
+    no instance metadata, and the default chain is used.
+    """
+    import boto3
+    creds = None
+    try:
+        from botocore.credentials import InstanceMetadataFetcher, InstanceMetadataProvider
+        creds = InstanceMetadataProvider(
+            iam_role_fetcher=InstanceMetadataFetcher(timeout=1, num_attempts=1)).load()
+    except Exception:  # noqa: BLE001 - no instance metadata: the default chain
+        creds = None
+    if creds is None:
+        return boto3.client(service, region_name=region, config=config)
+    import botocore.session
+    # The profile suppressed too: a client config still reads the profile.
+    core = botocore.session.Session(session_vars={'profile': (None, None, None, None)})
+    core._credentials = creds
+    return boto3.Session(botocore_session=core).client(service, region_name=region, config=config)
+
+
 class SessionStoreError(Exception):
     """A durable session-store call failed. Carries the error code or the
     exception type only: a message can carry an ARN or an endpoint."""
@@ -635,9 +662,8 @@ class SessionGrantStore:
                     and isinstance(self.region, str) and self._REGION.fullmatch(self.region)):
                 raise SessionStoreError('session_store is misconfigured')
             # Imported only when a policy names a store.
-            import boto3
             from botocore.config import Config
-            self._client = boto3.client('dynamodb', region_name=self.region, config=Config(
+            self._client = _instance_role_client('dynamodb', self.region, Config(
                 connect_timeout=1, read_timeout=2, retries={'max_attempts': 2, 'mode': 'standard'}))
         return self._client
 
@@ -1404,6 +1430,8 @@ class SamlService(BaseService):
 
                     # One-time use, before any identity is derived from it.
                     if not self._claim_assertion(authn_response):
+                        self.log.warning('SAML sign-in refused: the assertion was already used '
+                                         'or could not be recorded as used')
                         raise web.HTTPFound('/login')
 
                     # Get user identity from response
@@ -1421,6 +1449,7 @@ class SamlService(BaseService):
                                    str(subject.text))
 
                     # Extract user info from SAML attributes
+                    await self._warm_email_from_name_id(identity)
                     user_info = self._extract_user_info_from_identity(identity, subject)
 
                     if self._group_role_policy() is not None:
@@ -1433,6 +1462,10 @@ class SamlService(BaseService):
                                     self._pending_auth.pop(pending_token, None)
                         roles = self._group_roles(user_info)
                         if not roles:
+                            self.log.warning(
+                                'SAML sign-in refused for %r: none of its %d asserted groups '
+                                'maps to a Caldera role', str(user_info.get('name_id') or ''),
+                                len(user_info.get('groups') or []))
                             # This POST already consumed the validated assertion.
                             self._revoke_owned_group_account(user_info)
                             return self._no_access()
@@ -2705,26 +2738,43 @@ class SamlService(BaseService):
                 self._store_background(fn, *args)
         return outcome
 
+    def _role_refused(self, info, reason, durable):
+        """Log why a group-role sign-in was refused, then refuse it.
+
+        Every refusal below ends in the same opaque 403 page, so without this
+        line the reason was invisible: a service account with no mail claim
+        looked exactly like a replayed assertion or a missing role. A sign-in
+        (durable) logs a warning; a restore or a recheck logs at debug.
+        """
+        subject = info.get('name_id') if isinstance(info, dict) else None
+        log = self.log.warning if durable else self.log.debug
+        log('SAML sign-in refused for %r: %s', str(subject or ''), reason)
+        return False
+
     async def _apply_group_role_once(self, info, role, *, stored_subject, durable, deferred):
         subject = info.get('name_id')
         if not isinstance(subject, str) or not subject.strip():
-            return False
+            return self._role_refused(info, 'the assertion has no NameID', durable)
         if (not isinstance(info.get('groups'), (list, tuple))
                 or not all(isinstance(group, str) for group in info['groups'])):
-            return False
+            return self._role_refused(info, 'the groups claim is malformed', durable)
         lifetime = self._session_limits()[1]
         info.setdefault('authn_expires_at', time.time() + lifetime)
         if not self._live_group_expiry(info['authn_expires_at']):
-            return False
+            return self._role_refused(info, 'the assertion has already expired', durable)
         info['authn_expires_at'] = min(info['authn_expires_at'], time.time() + lifetime)
         roles = self._group_roles(info)
         if role not in roles:
-            return False
+            return self._role_refused(info, 'the selected role is not one the groups claim grants', durable)
         info['selected_role'] = role
         auth = self.get_service('auth_svc')
         username = info.get('email')
-        if not auth or not username:
-            return False
+        if not auth:
+            return self._role_refused(info, 'the auth service is unavailable', durable)
+        if not username:
+            return self._role_refused(
+                info, 'the assertion has no email claim (give the account a mail address, or '
+                      'list its exact NameID in email_from_name_id)', durable)
         # A NameID's former usernames must not retain sessions after a rename,
         # including when the new username is provisioned with a lower role.
         self._revoke_owned_group_account(info, except_username=username, durable=durable,
@@ -2734,7 +2784,7 @@ class SamlService(BaseService):
             owner = (await self._prior_name_owner(subject)
                      if durable and self._session_store() is not None else None)
         except SessionStoreError:
-            return False
+            return self._role_refused(info, 'the session store could not be read', durable)
         # Core Caldera only understands APP, RED and BLUE. Keep the application
         # roles separate: never place ADMIN/REPORT in Access enum permissions.
         eligible = {permission for granted in roles for permission in self._role_permissions(granted)}
@@ -2744,7 +2794,7 @@ class SamlService(BaseService):
         binding = bindings.get(username)
         owned = binding is not None and binding[1] is existing
         if owned and binding[0] != subject:
-            return False
+            return self._role_refused(info, 'the username is bound to a different NameID', durable)
         if existing is not None and set(existing.permissions) == set(permissions):
             if isinstance(subject, str) and subject:
                 # A configured account may authenticate through SAML without
@@ -2758,7 +2808,7 @@ class SamlService(BaseService):
             return await self._persist_subject(username, stored, owner) if durable else True
         if not self._may_write_user(user_exists=existing is not None):
             self._revoke_owned_group_account(info, durable=durable, deferred=deferred)
-            return False
+            return self._role_refused(info, 'this instance may not create or update Caldera users', durable)
         try:
             password = getattr(existing, 'password', None) or self._generate_temp_password()
             # AuthService.User is the core class-level namedtuple. create_user
@@ -2766,7 +2816,7 @@ class SamlService(BaseService):
             # Report's APP-only permissions.
             updated = auth.User(username, password, permissions)
             if set(updated.permissions) != set(permissions):
-                return False
+                return self._role_refused(info, 'Caldera rejected the role permissions', durable)
             auth.user_map[username] = updated
             if isinstance(subject, str) and subject:
                 bindings[username] = (subject, updated, existing is None or bool(owned and binding[2]))
@@ -2992,6 +3042,112 @@ class SamlService(BaseService):
             return list(value) if isinstance(value, (list, tuple)) else [value]
         return []
 
+    # Service accounts that may sign in without an email claim. Caldera keys a
+    # SAML user by its email; an account the organization will not give a mail
+    # address (a pentest identity, for one) had no way in. Only an EXACT NameID
+    # listed here gets its NameID as its email: a general fallback would let an
+    # account with no mail take the username another account's mail claims.
+    _EMAIL_FROM_NAME_ID_TTL = 60.0
+    _EMAIL_FROM_NAME_ID_MAX = 50
+    _EMAIL_SHAPE = re.compile(r'[^@\s]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?')
+
+    def _email_from_name_id(self, name_id):
+        """The listed entry ``name_id`` matches, else None.
+
+        The entry, not the asserted value: Caldera's usernames are
+        case-sensitive, so ``SVC@x`` and ``svc@x`` must not become two accounts.
+        Entries and NameIDs are ASCII (_email_from_name_id_entries), where
+        lower() and casefold() agree; a fold that expands (``ß`` to ``ss``)
+        would make a listed entry admit a different, unlisted identity.
+        """
+        # Listed entries are already email-shaped, so only an email-shaped
+        # NameID can match one.
+        value = str(name_id or '').strip()
+        if not value or not value.isascii():
+            return None
+        key = value.lower()
+        return key if key in self._email_from_name_id_subjects() else None
+
+    def _email_from_name_id_subjects(self):
+        """The listed NameIDs, lower-cased: config, plus an optional SSM parameter.
+
+        ``user_provisioning.email_from_name_id`` is a static list. The parameter
+        named by ``CALDERA_SAML_EMAIL_FROM_NAME_ID_PARAM`` (or
+        ``user_provisioning.email_from_name_id_param``) holds a JSON list, or an
+        object with a ``subjects`` list, so an administration console can
+        manage it without a redeploy. It is read only when an assertion has no
+        email claim, cached for a minute, and a read failure contributes no
+        entries: a parameter that cannot be read never admits anyone.
+        """
+        up = self._saml_config.get('user_provisioning', {}) or {}
+        subjects = set(self._email_from_name_id_entries(up.get('email_from_name_id')))
+        name = self._email_from_name_id_param_name()
+        if name:
+            subjects |= self._email_from_name_id_param(name)
+        return subjects
+
+    def _email_from_name_id_param_name(self):
+        up = self._saml_config.get('user_provisioning', {}) or {}
+        name = (os.environ.get('CALDERA_SAML_EMAIL_FROM_NAME_ID_PARAM')
+                or up.get('email_from_name_id_param') or '')
+        return name.strip() if isinstance(name, str) else ''
+
+    async def _warm_email_from_name_id(self, identity):
+        """Read the parameter on a worker thread before extraction needs it.
+
+        _extract_user_info_from_identity is synchronous and runs on the event
+        loop; a cold read there would stall every request on this worker for
+        the SSM timeouts. Only an assertion with no email claim reads it.
+        """
+        name = self._email_from_name_id_param_name()
+        if not name or self._identity_emails(identity):
+            return
+        await asyncio.get_running_loop().run_in_executor(
+            None, self._email_from_name_id_param, name)
+
+    def _email_from_name_id_entries(self, raw):
+        if not isinstance(raw, (list, tuple)):
+            return []
+        out = []
+        for entry in raw[:self._EMAIL_FROM_NAME_ID_MAX]:
+            if isinstance(entry, str):
+                value = entry.strip()
+                if (value and value.isascii() and len(value) <= 254
+                        and self._EMAIL_SHAPE.fullmatch(value)):
+                    out.append(value.lower())
+        return out
+
+    def _email_from_name_id_param(self, name):
+        now = time.monotonic()
+        cached = getattr(self, '_email_from_name_id_cache', None)
+        if cached and cached[0] == name and now - cached[1] < self._EMAIL_FROM_NAME_ID_TTL:
+            return cached[2]
+        subjects = frozenset()
+        try:
+            from botocore.config import Config
+            region = (os.environ.get('AWS_REGION') or os.environ.get('AWS_DEFAULT_REGION')
+                      or ((self._group_role_policy() or {}).get('session_store') or {}).get('region'))
+            client = _instance_role_client('ssm', region, Config(
+                connect_timeout=2, read_timeout=2, retries={'max_attempts': 1}))
+            raw = json.loads(client.get_parameter(Name=name)['Parameter']['Value'])
+            if isinstance(raw, dict):
+                raw = raw.get('subjects')
+            subjects = frozenset(self._email_from_name_id_entries(raw))
+        except Exception as exc:  # noqa: BLE001 - any failure lists no one
+            self.log.warning('SAML: could not read email_from_name_id parameter %r (%s); '
+                             'no NameID fallback this minute', name, type(exc).__name__)
+        self._email_from_name_id_cache = (name, now, subjects)
+        return subjects
+
+    def _identity_emails(self, identity):
+        up = self._saml_config.get('user_provisioning', {}) or {}
+        return self._identity_values(identity, [
+            up.get('email_attribute'),
+            'email', 'emailAddress', 'mail',
+            'urn:oid:0.9.2342.19200300.100.1.3',
+            'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress',
+        ])
+
     def _extract_user_info_from_identity(self, identity: Dict[str, Any], subject) -> Dict[str, Any]:
         """Extract user information from SAML identity attributes.
 
@@ -3023,14 +3179,16 @@ class SamlService(BaseService):
             'groups': [],
         }
 
-        emails = self._identity_values(identity, [
-            up.get('email_attribute'),
-            'email', 'emailAddress', 'mail',
-            'urn:oid:0.9.2342.19200300.100.1.3',
-            'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress',
-        ])
+        emails = self._identity_emails(identity)
         if emails:
             user_info['email'] = emails[0]
+        else:
+            fallback = self._email_from_name_id(subject.text)
+            if fallback:
+                user_info['email'] = fallback
+                user_info['email_source'] = 'name_id'
+                self.log.info('SAML: no email claim for %r; using its NameID, which is '
+                              'listed in email_from_name_id', fallback)
 
         names = self._identity_values(identity, [
             up.get('name_attribute'),

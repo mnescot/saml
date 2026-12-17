@@ -167,6 +167,33 @@ core's native credential behavior.
 
 Existing account-creation/update opt-outs still apply. If the exact permissions
 cannot be applied, sign-in is refused rather than retaining an older role.
+Every refused sign-in logs a warning with its reason (no email claim, no
+mapped group, a reused assertion and so on); the browser still sees one opaque
+403 page.
+
+### Accounts without an email claim
+
+Caldera keys a SAML user by its email claim, so an account with no mail
+address (a service or pentest identity, for example) is refused. To admit one,
+list its exact NameID; that NameID is then used as its email. An account with
+an email claim never has it replaced, and an unlisted account without one is
+still refused.
+
+```json
+{"user_provisioning":{"email_from_name_id":["svc_pentest@example.org"]}}
+```
+
+The list can also live in an AWS SSM String parameter, so an administration
+console can manage it without a redeploy: set `CALDERA_SAML_EMAIL_FROM_NAME_ID_PARAM`
+(or `user_provisioning.email_from_name_id_param`) to the parameter name. Its
+value is a JSON list, or an object with a `subjects` list. The parameter is
+read only when an assertion has no email claim and is cached for a minute. If
+it cannot be read, it lists no one; the static list still applies. Entries
+must be ASCII and email-shaped, and at most 50 are used. They are matched
+case-insensitively, and the account's username is the listed entry in lower
+case, so every casing of one NameID is the same account. The parameter is read
+with the EC2 instance role's credentials even when `AWS_PROFILE` names another
+role; that role needs `ssm:GetParameter` on the parameter.
 
 Other server-side plugins may call `verified_group_identity(request)` when they
 need verified SAML groups and the `selected_role` on cookie-authenticated browser
