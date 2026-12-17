@@ -3026,10 +3026,10 @@ class SamlService(BaseService):
 
     def _email_from_name_id(self, name_id):
         """``name_id`` when it is listed in email_from_name_id, else None."""
+        # Listed entries are already email-shaped (_email_from_name_id_entries),
+        # so only an email-shaped NameID can match one.
         value = str(name_id or '').strip()
-        if not value or len(value) > 254 or not self._EMAIL_SHAPE.fullmatch(value):
-            return None
-        return value if value.casefold() in self._email_from_name_id_subjects() else None
+        return value if value and value.casefold() in self._email_from_name_id_subjects() else None
 
     def _email_from_name_id_subjects(self):
         """The listed NameIDs, case-folded: config, plus an optional SSM parameter.
