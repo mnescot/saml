@@ -207,3 +207,101 @@ def test_restores_log_refusals_quietly():
     assert svc._role_refused({'name_id': SVC_ID}, 'reason-y', True) is False
     assert svc.log.lines[-1][0] == 'warning'
 
+
+
+# ── review fixes (saml#17 / caldera-deployalt#671) ───────────────────────────
+
+@pytest.mark.parametrize('name_id', [SVC_ID.upper(), 'Svc_Pentest@Example.org', f'  {SVC_ID} '])
+def test_every_casing_of_a_listed_name_id_is_one_account(name_id):
+    # Caldera usernames are case-sensitive: return the listed entry, not the
+    # asserted spelling, or each casing provisions its own account.
+    svc, _ = _svc([SVC_ID.upper()])
+    assert _info(svc, {'groups': ['R']}, name_id=name_id)['email'] == SVC_ID
+
+
+def test_an_expanding_case_fold_admits_no_one():
+    # casefold('straße') == 'strasse': a listed 'straße' must not admit the
+    # distinct identity 'strasse', nor a listed ASCII entry a lookalike NameID.
+    svc, _ = _svc(['straße@example.org', 'svc@example.org', 'kvc@example.org'])
+    assert svc._email_from_name_id_subjects() == {'svc@example.org', 'kvc@example.org'}
+    assert _info(svc, {'groups': ['R']}, name_id='strasse@example.org')['email'] is None
+    assert _info(svc, {'groups': ['R']}, name_id='straße@example.org')['email'] is None
+    assert _info(svc, {'groups': ['R']}, name_id='ſvc@example.org')['email'] is None  # long s
+    assert _info(svc, {'groups': ['R']}, name_id='Kvc@example.org')['email'] is None  # Kelvin
+
+
+def test_the_acs_reads_the_parameter_off_the_event_loop(monkeypatch):
+    import threading
+    threads = []
+
+    class Ssm(_Ssm):
+        def get_parameter(self, Name):
+            threads.append(threading.current_thread())
+            return super().get_parameter(Name)
+
+    ssm = Ssm(f'["{SVC_ID}"]')
+    _with_ssm(monkeypatch, ssm)
+    svc, auth = _svc()
+    loop_threads = []
+    real = svc._extract_user_info_from_identity
+
+    def extract(identity, subject):
+        loop_threads.append(threading.current_thread())
+        return real(identity, subject)
+    svc._extract_user_info_from_identity = extract
+    result = _acs(svc, {'groups': ['R']})
+    assert result.location.startswith('/saml/role-select?token=')
+    assert ssm.calls == 1
+    assert threads and loop_threads and threads[0] is not loop_threads[0]
+    assert SVC_ID in auth.user_map
+
+
+def test_the_acs_does_not_read_the_parameter_for_an_email_claim(monkeypatch):
+    ssm = _Ssm(f'["{SVC_ID}"]')
+    _with_ssm(monkeypatch, ssm)
+    svc, _ = _svc()
+    _acs(svc, {'email': ['a@example.org'], 'groups': ['R']}, name_id='a@example.org')
+    assert ssm.calls == 0
+
+
+def _saml_module(svc):
+    import sys
+    return sys.modules[type(svc).__module__]
+
+
+def test_clients_use_the_instance_role_not_the_ambient_profile(monkeypatch):
+    # AWS_PROFILE may name the cross-account inference role; the session table
+    # and the SSM parameter live in this account, under the instance role.
+    from botocore.credentials import Credentials, InstanceMetadataProvider
+    svc, _ = _svc()
+    saml = _saml_module(svc)
+    monkeypatch.setenv('AWS_PROFILE', 'no-such-inference-profile')
+    monkeypatch.setattr(InstanceMetadataProvider, 'load',
+                        lambda self: Credentials('INSTANCEROLE', 'secret', 'token'))
+    import boto3
+    monkeypatch.setattr(boto3, 'client', lambda *a, **k: pytest.fail('default chain used'))
+    client = saml._instance_role_client('ssm', 'us-west-2', None)
+    assert client._request_signer._credentials.access_key == 'INSTANCEROLE'
+
+
+def test_off_ec2_the_default_chain_is_used(monkeypatch):
+    from botocore.credentials import InstanceMetadataProvider
+    svc, _ = _svc()
+    saml = _saml_module(svc)
+    monkeypatch.setattr(InstanceMetadataProvider, 'load', lambda self: None)
+    import boto3
+    sentinel = object()
+    monkeypatch.setattr(boto3, 'client', lambda service, **k: sentinel)
+    assert saml._instance_role_client('ssm', 'us-west-2', None) is sentinel
+
+
+def test_the_session_store_and_the_parameter_share_the_instance_role_client(monkeypatch):
+    svc, _ = _svc()
+    saml = _saml_module(svc)
+    built = []
+    monkeypatch.setattr(saml, '_instance_role_client',
+                        lambda service, region, config: built.append(service) or _Ssm('[]'))
+    saml.SessionGrantStore('caldera-saml-sessions', 'us-west-2')._dynamodb()
+    monkeypatch.setenv(PARAM_ENV, '/caldera/saml/email-from-name-id')
+    svc._email_from_name_id_param('/caldera/saml/email-from-name-id')
+    assert built == ['dynamodb', 'ssm']
