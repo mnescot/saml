@@ -3660,6 +3660,13 @@ class SamlService(BaseService):
                 await auth_svc.handle_successful_login(request, username)
             except web.HTTPFound as landing:
                 await self._bind_group_session(request, user_info, identity)
+                if user_info.get('email_source') == 'name_id':
+                    # A service account admitted without an email claim
+                    # (email_from_name_id) skips the delegated-identity hop:
+                    # it is for a person's agent chat, and it takes the
+                    # browser through Cognito and Entra again, which a
+                    # sign-in worker cannot (and must not) follow.
+                    raise landing
                 raise self._chain_agentcore_identity(landing)
             await self._bind_group_session(request, user_info, identity)
         else:
