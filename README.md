@@ -193,7 +193,10 @@ must be ASCII and email-shaped, and at most 50 are used. They are matched
 case-insensitively, and the account's username is the listed entry in lower
 case, so every casing of one NameID is the same account. The parameter is read
 with the EC2 instance role's credentials even when `AWS_PROFILE` names another
-role; that role needs `ssm:GetParameter` on the parameter.
+role; that role needs `ssm:GetParameter` on the parameter. An account admitted
+this way lands in Caldera directly after choosing its role: it skips the
+delegated-identity hop (`AGENTCORE_IDENTITY_CHAIN`), which is for a person's
+agent chat and would send an automated sign-in back through Cognito and Entra.
 
 Other server-side plugins may call `verified_group_identity(request)` when they
 need verified SAML groups and the `selected_role` on cookie-authenticated browser
