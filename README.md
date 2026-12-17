@@ -188,9 +188,12 @@ console can manage it without a redeploy: set `CALDERA_SAML_EMAIL_FROM_NAME_ID_P
 (or `user_provisioning.email_from_name_id_param`) to the parameter name. Its
 value is a JSON list, or an object with a `subjects` list. The parameter is
 read only when an assertion has no email claim and is cached for a minute. If
-it cannot be read, it lists no one; the static list still applies. Entries are
-matched case-insensitively, must be email-shaped, and at most 50 are used.
-The instance role needs `ssm:GetParameter` on the parameter.
+it cannot be read, it lists no one; the static list still applies. Entries
+must be ASCII and email-shaped, and at most 50 are used. They are matched
+case-insensitively, and the account's username is the listed entry in lower
+case, so every casing of one NameID is the same account. The parameter is read
+with the EC2 instance role's credentials even when `AWS_PROFILE` names another
+role; that role needs `ssm:GetParameter` on the parameter.
 
 Other server-side plugins may call `verified_group_identity(request)` when they
 need verified SAML groups and the `selected_role` on cookie-authenticated browser
